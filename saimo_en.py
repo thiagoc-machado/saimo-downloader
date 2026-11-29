@@ -50,6 +50,7 @@ RE_VEGA = re.compile(r'(?:https?:)?//[^\s"\'<>\\]*vixcloud[^\s"\'<>\\]*')
 RE_ATRIB = re.compile(r"""(?:src|url|file|playlist)\s*[:=]\s*['"]([^'"]+)['"]""")
 IGNORAR_HEADERS = {"host", "content-length", "range", "connection", "accept-encoding",
                    "if-none-match", "if-modified-since", "if-range", "te"}
+IGNORAR_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".woff", ".woff2")
 PROVEDORES_BAIXADOR = ("vidlink", "capture", "vidsrc", "vixsrc")
 
 
@@ -95,7 +96,7 @@ def _midias_html(texto: str) -> list[str]:
 
 
 def _playlists(texto: str, base: str) -> list[str]:
-    """Extrai playlists de páginas de embed (atributos, vixcloud, m3u8)."""
+    """Extrai playlists de páginas de embed, priorizando caminhos /playlist/."""
     achados = _midias_html(texto)
     achados += [a.replace("\\/", "/") for a in RE_VEGA.findall(texto or "")]
     achados += [a.replace("\\/", "/") for a in RE_ATRIB.findall(texto or "")
@@ -103,11 +104,21 @@ def _playlists(texto: str, base: str) -> list[str]:
     saida = []
     for achado in achados:
         url = urljoin(base, achado)
-        if "vixcloud" in url and "playlist" in url and "h=1" not in url:
-            url += "&h=1" if "?" in url else "?h=1"
+        if urlparse(url).path.lower().endswith(IGNORAR_EXT):
+            continue
         if url not in saida:
             saida.append(url)
+    saida.sort(key=lambda u: "/playlist/" not in u)
     return saida
+
+
+def _com_token(url: str, query: str) -> str:
+    """Repassa o token do embed para o playlist e força HLS (h=1)."""
+    if query and not urlparse(url).query:
+        url = f"{url}?{query}"
+    if "h=1" not in url:
+        url += "&h=1" if "?" in url else "?h=1"
+    return url
 
 
 def _varrer_midias(obj, achados: list | None = None) -> list[str]:
@@ -386,13 +397,15 @@ def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
         raise ResolveError("vixsrc_sem_fonte", str(list(dados)[:6]))
 
     embed = urljoin("https://vixsrc.to/", str(bruto))
+    token = urlparse(embed).query
     control.checkpoint()
     pagina = _get(embed, "https://vixsrc.to/")
     if pagina.status_code != 200:
         raise ResolveError("vixsrc_embed", str(pagina.status_code))
-    playlists = _playlists(pagina.text, embed)
+
+    playlists = [_com_token(url, token) for url in _playlists(pagina.text, embed)]
     if not playlists:
-        playlists = _playlists(json.dumps(dados), embed)
+        playlists = [_com_token(url, token) for url in _playlists(json.dumps(dados), embed)]
     if not playlists:
         raise ResolveError("vixsrc_sem_playlist")
 
@@ -1096,12 +1109,19 @@ def diagnostico(tmdb: int, kind: str, season: int = 1, episode: int = 1) -> int:
         print(json.dumps({"vixsrc_api": r.status_code, "corpo": r.text[:200]}))
         dados = r.json()
         embed = urljoin("https://vixsrc.to/", str(dados.get("src") or ""))
+        token = urlparse(embed).query
         pagina = requests.get(embed, headers={"User-Agent": UA,
                                               "Referer": "https://vixsrc.to/"},
                               timeout=TIMEOUT)
+        candidatos = [_com_token(u, token) for u in _playlists(pagina.text, embed)]
         print(json.dumps({"vixsrc_embed": pagina.status_code,
-                          "playlists": _playlists(pagina.text, embed)[:3],
-                          "bytes": len(pagina.text)}))
+                          "playlists": candidatos[:3], "bytes": len(pagina.text)}))
+        if candidatos:
+            cab = {"User-Agent": UA, "Referer": embed, "Range": "bytes=0-0"}
+            teste = requests.get(candidatos[0], headers=cab, stream=True, timeout=TIMEOUT)
+            print(json.dumps({"playlist_status": teste.status_code,
+                              "tipo": teste.headers.get("Content-Type")}))
+            teste.close()
     except (requests.RequestException, ValueError) as exc:
         print(json.dumps({"vixsrc": type(exc).__name__}))
     return 0
