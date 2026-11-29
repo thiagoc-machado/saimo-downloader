@@ -48,7 +48,7 @@
   <nav id="alphabet-rail" class="alphabet-rail" aria-label="Ir para títulos por letra" hidden></nav>
   <main>
     <section id="catalog-section">
-      <div class="heading"><div><h2 id="catalog-heading">Catálogo</h2><div id="catalog-count" class="subtle">Carregando catálogo…</div></div><div><button id="catalog-sync-button" class="btn primary" type="button">Atualizar catálogo</button><button id="en-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo EN</button><button id="en-sync-cancel" class="btn danger" type="button" hidden>Interromper EN</button></div></div>
+      <div class="heading"><div><h2 id="catalog-heading">Catálogo</h2><div id="catalog-count" class="subtle">Carregando catálogo…</div></div><div><button id="catalog-sync-button" class="btn primary" type="button">Atualizar catálogo BR</button><button id="en-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo EN</button><button id="en-sync-cancel" class="btn danger" type="button" hidden>Interromper EN</button></div></div>
       <nav id="en-kind-filter" class="en-kind-filter" aria-label="Filtrar catálogo EN por tipo" hidden><button type="button" data-en-kind="" aria-pressed="true">Tudo</button><button type="button" data-en-kind="f" aria-pressed="false">Filmes</button><button type="button" data-en-kind="s" aria-pressed="false">Séries</button></nav>
       <div id="en-sync-state" class="sync-progress" hidden><div class="job-metrics"><span id="en-sync-phase">Pronto para sincronizar.</span><span id="en-sync-count"></span></div><div class="bar"><i id="en-sync-bar" style="width:0%"></i></div><p id="en-sync-current" class="notice"></p><p id="en-sync-error" class="job-error" hidden></p></div>
       <div id="grid" class="grid"></div><div id="empty" class="empty" hidden></div>
@@ -483,7 +483,7 @@
       const enteringCatalog=!wasCatalog&&isCatalog;activeTab=name;
       $('#catalog-section').hidden = !isCatalog;$('#novelties-section').hidden=name!=='novelties';$('#downloads-section').hidden=name!=='downloads';
       $('#search').hidden=!isCatalog;$('#kind').hidden=!isCatalog||name==='en';$('#en-kind-filter').hidden=name!=='en';$('#alphabet-rail').hidden=!isCatalog||!Object.values(alphabetCounts).some(Boolean);updateEnKindFilter();
-      $('#catalog-heading').textContent = name === 'en' ? 'Catálogo EN · áudio original' : 'Catálogo';
+      $('#catalog-heading').textContent = name === 'en' ? 'Catálogo EN · áudio original' : 'Catálogo BR · dublado e legendado';
       $('#catalog-sync-button').hidden = name !== 'catalog'; $('#en-sync-button').hidden = name !== 'en';
       $('#en-sync-cancel').hidden = true;
       document.querySelectorAll('.tab').forEach(button => button.classList.toggle('active', button.dataset.tab === name));
