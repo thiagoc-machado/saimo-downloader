@@ -46,6 +46,8 @@ RE_HOTLINK = (403, 427, 428, 429)
 RE_MIDIA = re.compile(r'https?://[^\s"\'<>\\]+?\.(?:m3u8|mp4)[^\s"\'<>\\]*')
 RE_ROTA_MIDIA = re.compile(r"\.(?:mp4|m3u8)(?:\?|$)")
 RE_SHARD = re.compile(r"^(bcdn)(\d+)\.(.+)$")
+RE_VEGA = re.compile(r'(?:https?:)?//[^\s"\'<>\\]*vixcloud[^\s"\'<>\\]*')
+RE_ATRIB = re.compile(r"""(?:src|url|file|playlist)\s*[:=]\s*['"]([^'"]+)['"]""")
 IGNORAR_HEADERS = {"host", "content-length", "range", "connection", "accept-encoding",
                    "if-none-match", "if-modified-since", "if-range", "te"}
 PROVEDORES_BAIXADOR = ("vidlink", "capture", "vidsrc", "vixsrc")
@@ -90,6 +92,22 @@ def _m3u8s(texto: str) -> list[str]:
 
 def _midias_html(texto: str) -> list[str]:
     return list(dict.fromkeys(a.replace("\\/", "/") for a in RE_MIDIA.findall(texto or "")))
+
+
+def _playlists(texto: str, base: str) -> list[str]:
+    """Extrai playlists de páginas de embed (atributos, vixcloud, m3u8)."""
+    achados = _midias_html(texto)
+    achados += [a.replace("\\/", "/") for a in RE_VEGA.findall(texto or "")]
+    achados += [a.replace("\\/", "/") for a in RE_ATRIB.findall(texto or "")
+                if "playlist" in a or ".m3u8" in a or "vixcloud" in a]
+    saida = []
+    for achado in achados:
+        url = urljoin(base, achado)
+        if "vixcloud" in url and "playlist" in url and "h=1" not in url:
+            url += "&h=1" if "?" in url else "?h=1"
+        if url not in saida:
+            saida.append(url)
+    return saida
 
 
 def _varrer_midias(obj, achados: list | None = None) -> list[str]:
@@ -340,15 +358,18 @@ def _cabecalho_midia(referer: str, origem: str = "https://vidlink.pro") -> dict:
 
 # ------------------------------------------------------------------ vixsrc
 
+def _vixsrc_rota(kind: str, tmdb: int, temporada: int, episodio: int) -> str:
+    return (f"https://vixsrc.to/api/tv/{tmdb}/{temporada}/{episodio}" if kind == "tv"
+            else f"https://vixsrc.to/api/movie/{tmdb}")
+
+
 def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
-    """API JSON do vixsrc: devolve o playlist pronto, sem browser."""
+    """API JSON + página de embed: devolve o playlist HLS do vixcloud."""
     kind, tmdb = src["kind"], int(src["tmdb"])
     temporada = int(src.get("season") or 1)
     episodio = int(src.get("episode") or 1)
-    rota = (f"https://vixsrc.to/api/tv/{tmdb}/{temporada}/{episodio}" if kind == "tv"
-            else f"https://vixsrc.to/api/movie/{tmdb}")
     control.checkpoint()
-    resposta = _get(rota, "https://vixsrc.to/")
+    resposta = _get(_vixsrc_rota(kind, tmdb, temporada, episodio), "https://vixsrc.to/")
     if resposta.status_code != 200:
         raise ResolveError("vixsrc_api", str(resposta.status_code))
     try:
@@ -357,15 +378,26 @@ def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
         raise ResolveError("vixsrc_json") from exc
     if not isinstance(dados, dict):
         raise ResolveError("vixsrc_json")
-    playlist = dados.get("src") or dados.get("url") or dados.get("playlist")
-    if not playlist:
+    bruto = dados.get("src") or dados.get("url") or dados.get("playlist")
+    if not bruto:
         achados = _varrer_midias(dados)
-        playlist = achados[0] if achados else None
-    if not playlist:
+        bruto = achados[0] if achados else None
+    if not bruto:
         raise ResolveError("vixsrc_sem_fonte", str(list(dados)[:6]))
-    cand = _norm(str(playlist), _cabecalho_midia("https://vixsrc.to/", "https://vixsrc.to"),
-                 1080, "vixsrc")
-    return [cand]
+
+    embed = urljoin("https://vixsrc.to/", str(bruto))
+    control.checkpoint()
+    pagina = _get(embed, "https://vixsrc.to/")
+    if pagina.status_code != 200:
+        raise ResolveError("vixsrc_embed", str(pagina.status_code))
+    playlists = _playlists(pagina.text, embed)
+    if not playlists:
+        playlists = _playlists(json.dumps(dados), embed)
+    if not playlists:
+        raise ResolveError("vixsrc_sem_playlist")
+
+    cab = _cabecalho_midia(embed, "https://vixsrc.to")
+    return [_norm(url, dict(cab), 1080, "vixsrc") for url in playlists[:3]]
 
 
 # ------------------------------------------------------------------ vidlink
@@ -937,13 +969,29 @@ def _baixar_ytdlp(cand: dict, alvo: Path, progress, control) -> str | None:
 
 
 def baixar_ytdlp(cand: dict, output_base: str, progress, control) -> str | None:
-    """Direto, depois proxy do saimo, depois ffmpeg e por fim yt-dlp."""
+    """Direto, depois proxy do saimo, depois ffmpeg (proxy) e por fim yt-dlp."""
     alvo = Path(output_base)
     alvo.parent.mkdir(parents=True, exist_ok=True)
     final = Path(str(alvo) + ".mp4")
     temporary = Path(str(final) + ".part")
+    hls = ".m3u8" in str(cand.get("url", "")).lower()
     if ESPERA_DOWNLOAD > 0:
         time.sleep(ESPERA_DOWNLOAD)
+    if hls:
+        prox = getattr(core, "prox", None)
+        if callable(prox):
+            try:
+                alvo_prox = prox(str(cand["url"]), (cand.get("headers") or {}).get("Referer"))
+            except Exception:
+                alvo_prox = None
+            if alvo_prox and _baixar_ffmpeg(cand, temporary, progress, control, alvo_prox):
+                os.replace(temporary, final)
+                return str(final)
+            temporary.unlink(missing_ok=True)
+        if _baixar_ffmpeg(cand, temporary, progress, control):
+            os.replace(temporary, final)
+            return str(final)
+        temporary.unlink(missing_ok=True)
     for tentativa in range(1, TENTATIVAS_DOWNLOAD + 1):
         temporary.unlink(missing_ok=True)
         if _baixar_requests(cand, temporary, progress, control):
@@ -956,17 +1004,7 @@ def baixar_ytdlp(cand: dict, output_base: str, progress, control) -> str | None:
         temporary.unlink(missing_ok=True)
         if tentativa < TENTATIVAS_DOWNLOAD:
             time.sleep(_espera(None, tentativa))
-    prox = getattr(core, "prox", None)
-    if callable(prox):
-        try:
-            alvo_prox = prox(str(cand["url"]), (cand.get("headers") or {}).get("Referer"))
-        except Exception:
-            alvo_prox = None
-        if alvo_prox and _baixar_ffmpeg(cand, temporary, progress, control, alvo_prox):
-            os.replace(temporary, final)
-            return str(final)
-        temporary.unlink(missing_ok=True)
-    if _baixar_ffmpeg(cand, temporary, progress, control):
+    if not hls and _baixar_ffmpeg(cand, temporary, progress, control):
         os.replace(temporary, final)
         return str(final)
     temporary.unlink(missing_ok=True)
@@ -1051,14 +1089,21 @@ def _opensubtitles(method: str, path: str, params: dict | None = None,
 # ------------------------------------------------------------------ cli
 
 def diagnostico(tmdb: int, kind: str, season: int = 1, episode: int = 1) -> int:
-    for nome, url in (("vixsrc", f"https://vixsrc.to/api/tv/{tmdb}/{season}/{episode}"
-                       if kind == "tv" else f"https://vixsrc.to/api/movie/{tmdb}"),):
-        try:
-            r = requests.get(url, headers={"User-Agent": UA,
-                                           "Referer": "https://vixsrc.to/"}, timeout=TIMEOUT)
-            print(json.dumps({"fonte": nome, "status": r.status_code, "corpo": r.text[:250]}))
-        except requests.RequestException as exc:
-            print(json.dumps({"fonte": nome, "erro": type(exc).__name__}))
+    rota = _vixsrc_rota(kind, tmdb, season, episode)
+    try:
+        r = requests.get(rota, headers={"User-Agent": UA, "Referer": "https://vixsrc.to/"},
+                         timeout=TIMEOUT)
+        print(json.dumps({"vixsrc_api": r.status_code, "corpo": r.text[:200]}))
+        dados = r.json()
+        embed = urljoin("https://vixsrc.to/", str(dados.get("src") or ""))
+        pagina = requests.get(embed, headers={"User-Agent": UA,
+                                              "Referer": "https://vixsrc.to/"},
+                              timeout=TIMEOUT)
+        print(json.dumps({"vixsrc_embed": pagina.status_code,
+                          "playlists": _playlists(pagina.text, embed)[:3],
+                          "bytes": len(pagina.text)}))
+    except (requests.RequestException, ValueError) as exc:
+        print(json.dumps({"vixsrc": type(exc).__name__}))
     return 0
 
 
