@@ -87,7 +87,7 @@ def _norm(url: str, headers: dict | None = None, quality: int | None = None,
 
 
 def _m3u8s(texto: str) -> list[str]:
-    achados = re.findall(r'https?://[^\s"\'\\<>]+?\.m3u8[^\s"\'<>\\]*', texto)
+    achados = re.findall(r'https?://[^\s"\'\\<>]+?\.m3u8[^\s"\'\\<>]*', texto)
     return list(dict.fromkeys(a.replace("\\/", "/") for a in achados))
 
 
@@ -373,7 +373,7 @@ def _vixsrc_rota(kind: str, tmdb: int, temporada: int, episodio: int) -> str:
 
 
 def _resolver_playlist(embed: str, token: str, control) -> dict | None:
-    """Testa host/param/referer até achar o playlist que responde mídia."""
+    """Matriz barata: host/param/referer até achar playlist que responda mídia."""
     ident = urlparse(embed).path.rstrip("/").split("/")[-1]
     if not ident.isdigit():
         return None
@@ -400,8 +400,39 @@ def _resolver_playlist(embed: str, token: str, control) -> dict | None:
     return None
 
 
+def _playlist_no_navegador(embed: str, control) -> dict | None:
+    """Busca o playlist de dentro da página, com o contexto e os cookies do embed."""
+    ident = urlparse(embed).path.rstrip("/").split("/")[-1]
+    token = urlparse(embed).query
+    if not ident.isdigit() or not token:
+        return None
+    _vaga_captura()
+    ctx = _abrir_contexto(_obter_browser())
+    try:
+        pagina = ctx.new_page()
+        _abrir(pagina, embed)
+        pagina.wait_for_timeout(1500)
+        alvo = f"/playlist/{ident}?{token}&h=1"
+        dados = pagina.evaluate(
+            "async (u) => { try { const r = await fetch(u, {credentials: 'include'});"
+            " const t = await r.text(); return {s: r.status, t: t.slice(0, 600)}; }"
+            " catch (e) { return {s: 0, t: ''}; } }", alvo)
+        if isinstance(dados, dict) and dados.get("s") == 200 and "#EXTM3U" in (dados.get("t") or ""):
+            url = f"https://vixsrc.to{alvo}"
+            cab = _cabecalho_midia(embed, "https://vixsrc.to")
+            cookie = _cookies_para(ctx, url)
+            if cookie:
+                cab["Cookie"] = cookie
+            return {"url": url, "headers": cab}
+        return None
+    finally:
+        try:
+            ctx.close()
+        except Exception:
+            pass
+
+
 def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
-    """API JSON + página de embed: devolve o playlist HLS do vixcloud."""
     kind, tmdb = src["kind"], int(src["tmdb"])
     temporada = int(src.get("season") or 1)
     episodio = int(src.get("episode") or 1)
@@ -425,14 +456,24 @@ def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
     embed = urljoin("https://vixsrc.to/", str(bruto))
     token = urlparse(embed).query
     control.checkpoint()
-    pagina = _get(embed, "https://vixsrc.to/")
-    if pagina.status_code != 200:
-        raise ResolveError("vixsrc_embed", str(pagina.status_code))
+    try:
+        pagina = _get(embed, "https://vixsrc.to/")
+    except ResolveError:
+        pagina = None
 
     achado = _resolver_playlist(embed, token, control)
     if achado:
         return [_norm(achado["url"], achado["headers"], 1080, "vixsrc")]
 
+    try:
+        achado = _playlist_no_navegador(embed, control)
+    except ResolveError:
+        achado = None
+    if achado:
+        return [_norm(achado["url"], achado["headers"], 1080, "vixsrc")]
+
+    if pagina is None or pagina.status_code != 200:
+        raise ResolveError("vixsrc_embed", str(getattr(pagina, "status_code", 0)))
     alternativas = [_com_token(url, token) for url in _playlists(pagina.text, embed)]
     if not alternativas:
         raise ResolveError("vixsrc_sem_playlist")
@@ -1136,13 +1177,14 @@ def diagnostico(tmdb: int, kind: str, season: int = 1, episode: int = 1) -> int:
         print(json.dumps({"vixsrc_api": r.status_code, "corpo": r.text[:200]}))
         embed = urljoin("https://vixsrc.to/", str(r.json().get("src") or ""))
         token = urlparse(embed).query
-        pagina = requests.get(embed, headers={"User-Agent": UA,
-                                              "Referer": "https://vixsrc.to/"},
-                              timeout=TIMEOUT)
-        print(json.dumps({"vixsrc_embed": pagina.status_code,
-                          "brutos": _playlists(pagina.text, embed)[:3]}))
         achado = _resolver_playlist(embed, token, Controle())
-        print(json.dumps({"playlist": achado["url"] if achado else None}))
+        print(json.dumps({"por_requests": achado["url"] if achado else None}))
+        if not achado:
+            try:
+                achado = _playlist_no_navegador(embed, Controle())
+                print(json.dumps({"por_navegador": achado["url"] if achado else None}))
+            except Exception as exc:
+                print(json.dumps({"por_navegador": type(exc).__name__}))
     except (requests.RequestException, ValueError) as exc:
         print(json.dumps({"vixsrc": type(exc).__name__}))
     return 0
