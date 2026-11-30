@@ -105,6 +105,23 @@ def limpar_dados_job(output_base: str) -> None:
         pass
 
 
+def grupo_episodio_serie(titulo: str, tipo: str | None = None):
+    """Retorna a chave e os rótulos de um job de episódio, se o título combinar."""
+    if tipo not in (None, "s"):
+        return None
+    match = re.fullmatch(
+        r"(?P<serie>.+?)\s+S(?P<temporada>\d{1,3})E(?P<episodio>\d{1,3})"
+        r"(?:\s+\[(?P<versao>[^\]]+)\])?",
+        str(titulo or "").strip(), re.IGNORECASE)
+    if not match:
+        return None
+    serie = match.group("serie").strip()
+    temporada = int(match.group("temporada"))
+    versao = (match.group("versao") or "").strip()
+    chave = (serie.casefold(), temporada, versao.casefold())
+    return chave, serie, temporada, versao
+
+
 def limpar_progresso_job(output_base: str) -> None:
     """Remove apenas temporários de um job pausado, preservando arquivos finais."""
     base = Path(output_base).resolve()
@@ -1235,18 +1252,44 @@ def failed_jobs(req: Request, pagina: int = 0, limite: int = 25):
     pagina = max(0, pagina)
     limite = max(1, min(50, limite))
     with session() as con:
-        total = con.execute(
-            "SELECT COUNT(*) FROM jobs WHERE hidden=0 AND status='erro'").fetchone()[0]
-        paginas = (total + limite - 1) // limite
-        pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
-            "SELECT * FROM jobs WHERE hidden=0 AND status='erro' "
-            "ORDER BY erro_em DESC,id DESC LIMIT ? OFFSET ?",
-            (limite, pagina * limite))]
+            "SELECT j.id,j.titulo,i.tipo AS item_tipo FROM jobs j "
+            "LEFT JOIN items i ON i.id=j.item_id "
+            "WHERE j.hidden=0 AND j.status='erro' ORDER BY j.erro_em DESC,j.id DESC")]
+        entries = []
+        series_groups = {}
         for row in rows:
-            row.pop("diagnostico", None)
-    return {"jobs": rows, "total": total, "pagina": pagina,
-            "limite": limite, "paginas": paginas}
+            info = grupo_episodio_serie(row["titulo"], row["item_tipo"])
+            if info:
+                key, series, season, version = info
+                entry = series_groups.get(key)
+                if entry is None:
+                    entry = {"tipo": "serie", "chave": f"{key[0]}|{season}|{key[2]}",
+                             "serie": series, "temporada": season, "versao": version, "jobs": []}
+                    series_groups[key] = entry
+                    entries.append(entry)
+                entry["jobs"].append(row)
+            else:
+                entries.append({"tipo": "job", "jobs": [row]})
+        total = len(rows)
+        grupos = len(entries)
+        paginas = (grupos + limite - 1) // limite
+        pagina = min(pagina, max(0, paginas - 1))
+        pagina_entries = entries[pagina * limite:(pagina + 1) * limite]
+        page_ids = [int(job["id"]) for entry in pagina_entries for job in entry["jobs"]]
+        if page_ids:
+            placeholders = ",".join("?" for _ in page_ids)
+            full_rows = {int(row["id"]): dict(row) for row in con.execute(
+                f"SELECT * FROM jobs WHERE hidden=0 AND status='erro' AND id IN ({placeholders})", page_ids)}
+            for entry in pagina_entries:
+                entry["jobs"] = [full_rows[job["id"]] for job in entry["jobs"]
+                                 if job["id"] in full_rows]
+        pagina_entries = [entry for entry in pagina_entries if entry["jobs"]]
+    pagina_jobs = [job for entry in pagina_entries for job in entry["jobs"]]
+    for row in pagina_jobs:
+        row.pop("diagnostico", None)
+    return {"jobs": pagina_jobs, "entries": pagina_entries, "total": total,
+            "grupos": grupos, "pagina": pagina, "limite": limite, "paginas": paginas}
 
 
 @app.get("/api/jobs/{job_id}/diagnostic")
@@ -1376,6 +1419,87 @@ def retry_all_jobs(req: Request):
     for task in tasks:
         enfileirar(task)
     return {"ok": True, "retomados": len(tasks), "erros": errors}
+
+
+@app.post("/api/jobs/{job_id}/retry-series-group")
+def retry_series_group(req: Request, job_id: int):
+    checar(req)
+    tasks = []
+    errors = 0
+    with controle_lock:
+        with session() as con:
+            rows = [dict(row) for row in con.execute(
+                "SELECT j.id,j.titulo,j.task_json,i.tipo AS item_tipo FROM jobs j "
+                "LEFT JOIN items i ON i.id=j.item_id "
+                "WHERE j.hidden=0 AND j.status='erro' ORDER BY j.erro_em DESC,j.id DESC")]
+            seed = next((row for row in rows if int(row["id"]) == job_id), None)
+            seed_info = grupo_episodio_serie(seed["titulo"], seed["item_tipo"]) if seed else None
+            if not seed:
+                raise HTTPException(404, "episódio com erro não encontrado")
+            if not seed_info:
+                raise HTTPException(409, "este download não pertence a um grupo de episódios")
+            group_key = seed_info[0]
+            matching = [row for row in rows
+                        if (info := grupo_episodio_serie(row["titulo"], row["item_tipo"])) and info[0] == group_key]
+            for row in matching:
+                try:
+                    payload = json.loads(row["task_json"] or "")
+                    sources = payload["sources"]
+                    output_base = payload["output_base"]
+                    if not isinstance(sources, list) or not sources or not isinstance(output_base, str):
+                        raise ValueError("payload inválido")
+                    updated = con.execute(
+                        "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,"
+                        "bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL "
+                        "WHERE id=? AND hidden=0 AND status='erro'", (row["id"],)).rowcount
+                    if updated:
+                        tasks.append((int(row["id"]), row["titulo"], sources, output_base))
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    errors += 1
+    for task in tasks:
+        enfileirar(task)
+    return {"ok": True, "retomados": len(tasks), "erros": errors}
+
+
+@app.delete("/api/jobs/{job_id}/series-group")
+def delete_series_group(req: Request, job_id: int):
+    checar(req)
+    output_bases = []
+    with controle_lock:
+        with session() as con:
+            rows = [dict(row) for row in con.execute(
+                "SELECT j.id,j.titulo,j.task_json,i.tipo AS item_tipo FROM jobs j "
+                "LEFT JOIN items i ON i.id=j.item_id "
+                "WHERE j.hidden=0 AND j.status='erro' ORDER BY j.erro_em DESC,j.id DESC")]
+            seed = next((row for row in rows if int(row["id"]) == job_id), None)
+            seed_info = grupo_episodio_serie(seed["titulo"], seed["item_tipo"]) if seed else None
+            if not seed:
+                raise HTTPException(404, "episódio com erro não encontrado")
+            if not seed_info:
+                raise HTTPException(409, "este download não pertence a um grupo de episódios")
+            group_key = seed_info[0]
+            matching = [row for row in rows
+                        if (info := grupo_episodio_serie(row["titulo"], row["item_tipo"])) and info[0] == group_key]
+            download_root = Path(core.DESTINO).resolve()
+            for row in matching:
+                try:
+                    payload = json.loads(row["task_json"] or "")
+                    output_base = payload["output_base"]
+                    if not isinstance(output_base, str):
+                        raise ValueError("caminho inválido")
+                    output_path = Path(output_base).expanduser().resolve()
+                    if output_path == download_root or not output_path.is_relative_to(download_root):
+                        raise ValueError("caminho fora da pasta de destino")
+                    output_bases.append(output_base)
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    raise HTTPException(409, "os dados de um episódio não permitem apagar o grupo com segurança")
+            if matching:
+                ids = [int(row["id"]) for row in matching]
+                placeholders = ",".join("?" for _ in ids)
+                con.execute(f"DELETE FROM jobs WHERE hidden=0 AND status='erro' AND id IN ({placeholders})", ids)
+    for output_base in output_bases:
+        limpar_dados_job(output_base)
+    return {"ok": True, "apagados": len(output_bases)}
 
 
 @app.post("/api/jobs/{job_id}/pause")
