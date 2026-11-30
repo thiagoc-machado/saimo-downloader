@@ -20,6 +20,7 @@
     .empty{padding:54px 16px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:12px}.more{display:block;margin:22px auto 0;border:1px solid var(--line);background:var(--panel);border-radius:9px;padding:10px 18px}.more:disabled{opacity:.55;cursor:default}
     .download-layout{display:grid;grid-template-columns:minmax(260px,.8fr) minmax(0,1.5fr);gap:26px}.download-layout h3{font-size:15px;margin:0 0 12px}.job-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}.job-heading h3{margin:0}.list-actions{display:flex;flex-wrap:wrap;gap:7px}.list-action{border:1px solid var(--line);border-radius:7px;background:var(--panel2);padding:6px 9px;font-size:11px}.list-action:hover{border-color:var(--accent)}.list-action:disabled{opacity:.5;cursor:wait}.job-list-scroll{max-height:min(68vh,720px);overflow-y:auto;overscroll-behavior:contain;padding-right:4px}.stack{display:flex;flex-direction:column;gap:9px}.job{padding:12px 14px;border:1px solid var(--line);background:var(--panel);border-radius:10px}.job-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.job-name{flex:1;min-width:0;font-size:13px;font-weight:650;overflow-wrap:anywhere}.job-status{flex:none;max-width:48%;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:12px;white-space:nowrap}.job-failed{padding:8px 12px}.job-failed .job-top{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px}.job-failed .job-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;overflow-wrap:normal}.job-failed .job-status{max-width:150px;color:var(--danger)}.bar{height:5px;margin-top:10px;background:#303944;border-radius:10px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent)}.bar i.indeterminate{width:28%;animation:bar-progress 1.2s ease-in-out infinite alternate}@keyframes bar-progress{from{transform:translateX(0)}to{transform:translateX(250%)}}.job-error{color:var(--danger)}.job-actions{display:flex;gap:7px;margin-top:10px}.job-failed .job-actions{margin-top:6px}.job-action{border:1px solid var(--line);border-radius:7px;background:var(--panel2);padding:5px 9px;font-size:12px}.job-action:hover{border-color:var(--accent)}.job-action.danger:hover{border-color:var(--danger);color:var(--danger)}.job-action:disabled{opacity:.5;cursor:wait}.queue-pager,.file-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:10px}.file-tables{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}.file-table-wrap{min-width:0;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--panel)}.file-table-wrap h3{padding:12px 14px;margin:0;border-bottom:1px solid var(--line)}.file-table-scroll{max-height:380px;overflow:auto;overscroll-behavior:contain}.file-table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px}.file-table th,.file-table td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line)}.file-table thead{position:sticky;top:0;z-index:1;background:var(--panel)}.file-table th{color:var(--muted);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}.file-table tr:last-child td{border-bottom:0}.file-table th:last-child,.file-table td:last-child{width:78px;text-align:right;white-space:nowrap}.file-table a{display:block;color:var(--accent);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.file-table a:hover{text-decoration:underline}.file-empty{text-align:center!important;color:var(--muted);padding:22px 10px!important}
     .job-metrics{display:flex;flex-wrap:wrap;gap:5px 12px;margin-top:8px;color:var(--muted);font-size:12px}.job-metrics strong{color:var(--text);font-weight:600}.download-summary{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px;margin-top:24px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}.summary-stat{min-width:0}.summary-label{display:block;color:var(--muted);font-size:11px}.summary-value{display:block;margin-top:3px;font-size:17px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .failed-panel{margin-top:20px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}.failed-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}.failed-heading h3{margin:0;font-size:14px}.failed-list-scroll{max-height:360px;overflow-y:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:9px}.failed-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:10px}
     .diagnostic-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin:16px 0}.diagnostic-stat{min-width:0;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--panel2)}.diagnostic-stat span{display:block;color:var(--muted);font-size:11px}.diagnostic-stat strong{display:block;margin-top:3px;font-size:13px;overflow-wrap:anywhere}.diagnostic-error,.diagnostic-report{max-height:34vh;overflow:auto;padding:12px;border:1px solid var(--line);border-radius:9px;background:#101318;color:#ffd0d0;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.diagnostic-report{max-height:48vh;color:#d5e2e7}.diagnostic-attempt{padding:10px 12px;margin:7px 0;border:1px solid var(--line);border-radius:9px;background:var(--panel2);font-size:12px}.diagnostic-attempt strong{color:var(--text)}.diagnostic-attempt p{margin:4px 0 0;color:var(--muted);overflow-wrap:anywhere}.diagnostic-source-code{margin:7px 0 0;padding:8px;border-radius:6px;background:#101318;color:#c4d0d8;font:11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.diagnostic-empty{color:var(--muted);font-size:12px}.diagnostic-details{margin-top:14px}.diagnostic-details summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:650}.diagnostic-details .diagnostic-report{margin-top:8px}
     .job-actions{flex-wrap:wrap}
     dialog{width:min(850px,calc(100% - 28px));max-height:90vh;overflow:auto;padding:0;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text)}dialog::backdrop{background:#050709c9;backdrop-filter:blur(3px)}.modal-content{padding:22px}.modal-content h2{font-size:22px;line-height:1.2;margin:0 34px 6px 0}.modal-desc{color:var(--muted);font-size:13px}.detail-hero{display:grid;grid-template-columns:126px minmax(0,1fr);gap:19px;align-items:start;padding-right:28px}.detail-poster{width:126px;aspect-ratio:2/3;object-fit:cover;border-radius:9px;background:var(--panel2)}.detail-poster[hidden]{display:none}.detail-cast{margin-top:12px;color:var(--muted);font-size:13px;line-height:1.6}.synopsis{font-size:14px;line-height:1.6;color:#d8dee5;margin:15px 0}.detail-section-title{font-size:14px;margin:17px 0 8px}.episode-guide{border-top:1px solid var(--line);padding-top:2px;margin-top:14px}.season-guide{border:1px solid var(--line);border-radius:9px;margin:8px 0;overflow:hidden}.season-guide summary{cursor:pointer;padding:10px 12px;background:var(--panel2);font-size:13px;font-weight:650}.episode-list{padding:4px 12px}.episode-row{display:grid;grid-template-columns:46px minmax(0,1fr);gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);font-size:12px}.episode-row:last-child{border-bottom:0}.episode-number{font-weight:700;color:var(--text)}.episode-streams{display:flex;flex-wrap:wrap;gap:5px}.stream-badge{display:inline-flex;padding:2px 7px;border-radius:999px;background:#263c3a;color:var(--accent);font-size:11px}.stream-overview{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}.fields{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:16px 0}.field{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}.field[hidden]{display:none}.field select,.field input{width:auto;max-width:190px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;color:var(--text)}.field input[type=radio]{accent-color:var(--accent)}.versions{display:flex;gap:16px}.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:22px}.btn{border:1px solid var(--line);border-radius:9px;background:var(--panel2);padding:9px 14px}.btn.primary{background:var(--accent);border-color:var(--accent);color:#061613;font-weight:750}.close{position:absolute;right:17px;top:14px;width:34px;height:34px;border:0;border-radius:50%;background:transparent;color:var(--muted);font-size:23px}.close:hover{background:var(--panel2);color:var(--text)}
@@ -66,10 +67,15 @@
     </section>
     <section id="downloads-section" hidden>
       <div class="heading"><div><h2>Downloads</h2><div id="destination" class="subtle"></div></div></div>
-      <div class="download-layout"><div><div class="job-heading"><h3>Fila</h3><div class="list-actions"><button id="pause-all" class="list-action" type="button">Pausar tudo</button><button id="resume-all" class="list-action" type="button">Despausar todos</button><button id="retry-all" class="list-action" type="button">Tentar novamente todos</button><button id="clear-list" class="list-action" type="button">Limpar lista</button></div></div><div class="job-list-scroll"><div id="jobs" class="stack"></div></div><div class="queue-pager"><button id="jobs-prev" class="list-action" type="button">Anterior</button><span id="jobs-page" class="subtle">Carregando…</span><button id="jobs-next" class="list-action" type="button">Próxima</button></div></div><div class="file-tables">
+      <div class="download-layout"><div><div class="job-heading"><h3>Fila</h3><div class="list-actions"><button id="pause-all" class="list-action" type="button">Pausar tudo</button><button id="resume-all" class="list-action" type="button">Despausar todos</button><button id="clear-list" class="list-action" type="button">Limpar lista</button></div></div><div class="job-list-scroll"><div id="jobs" class="stack"></div></div><div class="queue-pager"><button id="jobs-prev" class="list-action" type="button">Anterior</button><span id="jobs-page" class="subtle">Carregando…</span><button id="jobs-next" class="list-action" type="button">Próxima</button></div></div><div class="file-tables">
         <section class="file-table-wrap"><h3>Filmes</h3><div class="file-table-scroll"><table class="file-table"><thead><tr><th>Arquivo</th><th>Tamanho</th></tr></thead><tbody id="movie-files"></tbody></table></div><div class="file-pager"><button id="movie-prev" class="list-action" type="button">Anterior</button><span id="movie-page" class="subtle">0 arquivos</span><button id="movie-next" class="list-action" type="button">Próxima</button></div></section>
         <section class="file-table-wrap"><h3>Séries</h3><div class="file-table-scroll"><table class="file-table"><thead><tr><th>Arquivo</th><th>Tamanho</th></tr></thead><tbody id="series-files"></tbody></table></div><div class="file-pager"><button id="series-prev" class="list-action" type="button">Anterior</button><span id="series-page" class="subtle">0 arquivos</span><button id="series-next" class="list-action" type="button">Próxima</button></div></section>
       </div></div>
+      <section class="failed-panel" aria-labelledby="failed-heading">
+        <div class="failed-heading"><h3 id="failed-heading">Com erro</h3><div class="list-actions"><button id="retry-all" class="list-action" type="button">Tentar novamente todos</button></div></div>
+        <div class="failed-list-scroll"><div id="failed-jobs" class="stack" aria-live="polite"></div></div>
+        <div class="failed-pager"><button id="failed-prev" class="list-action" type="button">Anterior</button><span id="failed-page" class="subtle">Carregando…</span><button id="failed-next" class="list-action" type="button">Próxima</button></div>
+      </section>
       <section class="completed-panel" aria-labelledby="completed-heading">
         <div class="completed-heading"><h3 id="completed-heading">Concluídos</h3><button id="clear-completed" class="list-action" type="button">Limpar completos</button></div>
         <div id="completed-list" class="completed-list" aria-live="polite"></div>
@@ -143,7 +149,7 @@
     let syncStartedAt = 0, activeTab = 'catalog', lastSyncStatus = null;
     let refreshingDownloads = false, lastFilesRefresh = 0, destinationLoaded = false;
     let completedPage = 0, completedTotal = -1, completedRefreshing = false, lastStorageRefresh = 0;
-    let jobsPage = 0, jobsTotal = -1;
+    let jobsPage = 0, jobsTotal = -1, failedPage = 0, failedTotal = -1;
     let fileEntries = [], filePages = {movies:0,series:0};
     const progressSamples = new Map();
     const headers = () => token ? {'x-token': token} : {};
@@ -742,8 +748,13 @@
       refreshingDownloads = true;
       try {
         const jobData = await api(`/api/jobs?pagina=${jobsPage}&limite=25`);
+        const failedCount=Number(jobData.counts?.erro||0);
+        if(failedTotal>=0&&failedCount>failedTotal)failedPage=0;
+        const failedData=await api(`/api/jobs/failed?pagina=${failedPage}&limite=25`);
         jobsPage=Number(jobData.pagina)||0;jobsTotal=Number(jobData.total)||0;
         const jobPages=Number(jobData.paginas)||0;
+        failedPage=Number(failedData.pagina)||0;failedTotal=Number(failedData.total)||0;
+        const failedPages=Number(failedData.paginas)||0;
         const completedCount=Number(jobData.counts?.concluido||0);
         const completedCountChanged=completedTotal!==completedCount;
         const newCompletion=completedTotal>=0&&completedCount>completedTotal;
@@ -751,6 +762,11 @@
         $('#jobs-page').textContent=jobsTotal?`Página ${jobsPage+1} de ${jobPages} · ${jobsTotal.toLocaleString('pt-BR')} itens`:'0 itens';
         $('#jobs-prev').disabled=jobsPage<=0;
         $('#jobs-next').disabled=jobsPage+1>=jobPages;
+        $('#failed-heading').textContent=`Com erro · ${failedTotal.toLocaleString('pt-BR')}`;
+        $('#failed-page').textContent=failedTotal?`Página ${failedPage+1} de ${failedPages} · ${failedTotal.toLocaleString('pt-BR')} itens`:'0 itens';
+        $('#failed-prev').disabled=failedPage<=0;
+        $('#failed-next').disabled=failedPage+1>=failedPages;
+        $('#retry-all').disabled=failedTotal===0;
         const now = Date.now();
         const tasks = [];
         if (!destinationLoaded) tasks.push(api('/api/config').then(config => { $('#destination').textContent = `Pasta: ${config.pasta}`; destinationLoaded = true; }));
@@ -758,13 +774,14 @@
         if (now-lastStorageRefresh>30000) tasks.push(api('/api/storage').then(data => { renderStorage(data); lastStorageRefresh=Date.now(); }));
         await Promise.all(tasks);
         if(completedCountChanged)await loadCompletedJobs(completedPage);
-        const jobs = $('#jobs'), jobsScroll=$('.job-list-scroll'), jobsScrollTop=jobsScroll.scrollTop; jobs.replaceChildren();
+        const jobs = $('#jobs'), failedJobs=$('#failed-jobs'), jobsScroll=$('.job-list-scroll'), failedScroll=$('.failed-list-scroll'), jobsScrollTop=jobsScroll.scrollTop, failedScrollTop=failedScroll.scrollTop; jobs.replaceChildren();failedJobs.replaceChildren();
         let totalSpeed=0;const jobMetrics=new Map(),jobsForMetrics=new Map();
         for(const job of [...(jobData.ativos||[]),...jobData.jobs])jobsForMetrics.set(Number(job.id),job);
         for(const job of jobsForMetrics.values()){const metric=measureJob(job,now);jobMetrics.set(Number(job.id),metric);totalSpeed+=metric.speed;}
         renderSummary(jobData.counts||{},totalSpeed);
-        if (!jobData.jobs.length) { const empty = document.createElement('div'); empty.className='empty'; empty.textContent='Não há downloads pendentes, com erro ou cancelados.'; jobs.append(empty); }
-        for (const job of jobData.jobs) {
+        if (!jobData.jobs.length) { const empty = document.createElement('div'); empty.className='empty'; empty.textContent='Não há downloads pendentes ou cancelados.'; jobs.append(empty); }
+        if (!failedData.jobs.length) { const empty = document.createElement('div'); empty.className='empty'; empty.textContent='Nenhum download com erro.'; failedJobs.append(empty); }
+        for (const job of [...jobData.jobs,...failedData.jobs]) {
           const card = document.createElement('div'); card.className='job';
           const top=document.createElement('div');top.className='job-top';const name=document.createElement('div');name.className='job-name';name.textContent=job.titulo;name.title=job.titulo;const status=document.createElement('div');status.className='job-status';
           const errorMessage=String(job.erro||'');
@@ -778,9 +795,9 @@
             if(isOriginal){const advice=document.createElement('p');advice.className='notice';advice.textContent='Se não funcionar, tente outro servidor, outra qualidade ou repita o download.';card.append(advice);}
             const actions=document.createElement('div');actions.className='job-actions';
             const diagnosticButton=document.createElement('button');diagnosticButton.type='button';diagnosticButton.className='job-action';diagnosticButton.textContent='Ver diagnóstico';diagnosticButton.addEventListener('click',()=>openJobDiagnostic(job));actions.append(diagnosticButton);
-            const addRetry=(label,options={})=>{const button=document.createElement('button');button.type='button';button.className='job-action';button.textContent=label;button.addEventListener('click',async()=>{button.disabled=true;try{await api(`/api/jobs/${job.id}/retry`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(options)});await refreshDownloads();showToast('Nova tentativa adicionada à fila.');}catch(error){alert(error.message);button.disabled=false;}});actions.append(button);};
+            const addRetry=(label,options={})=>{const button=document.createElement('button');button.type='button';button.className='job-action';button.textContent=label;button.addEventListener('click',async()=>{button.disabled=true;try{await api(`/api/jobs/${job.id}/retry`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(options)});jobsPage=0;failedPage=0;await refreshDownloads();showToast('Nova tentativa adicionada à fila.');}catch(error){alert(error.message);button.disabled=false;}});actions.append(button);};
             if(isOriginal){addRetry('Outro servidor',{outro_servidor:true});addRetry('Outra qualidade',{outra_qualidade:true});}
-            addRetry('Tentar novamente');card.append(actions);jobs.append(card);continue;
+            addRetry('Tentar novamente');card.append(actions);failedJobs.append(card);continue;
           }
           const percent=Math.max(0,Math.min(100,Number(job.pct)||0));const metric=jobMetrics.get(Number(job.id));
           const bytesDone=Number(job.bytes_done)||0,bytesTotal=Number(job.bytes_total)||0;
@@ -799,12 +816,12 @@
           if(['fila','resolvendo','baixando','pausando','pausado','cancelando'].includes(job.status)) addAction('Cancelar e apagar dados','cancel',true);
           if(actions.childElementCount) card.append(actions);jobs.append(card);
         }
-        jobsScroll.scrollTop=jobsScrollTop;
+        jobsScroll.scrollTop=jobsScrollTop;failedScroll.scrollTop=failedScrollTop;
       } catch(error) { $('#destination').textContent=error.message; }
       finally { refreshingDownloads = false; }
     }
     async function clearJobs(scope, button) {
-      if(scope==='list'&&!confirm('Limpar a lista? Downloads ativos serão mantidos. Os jobs na fila e pausados serão removidos e o progresso parcial descartado. Arquivos completos no disco não serão apagados.'))return;
+      if(scope==='list'&&!confirm('Limpar as listas de downloads? Downloads ativos serão mantidos. Jobs na fila, pausados, com erro, cancelados e registros de concluídos serão removidos do histórico; arquivos completos no disco não serão apagados. O progresso parcial será descartado.'))return;
       button.disabled=true;
       try {
         const result=await api('/api/jobs/clear',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({scope})});
@@ -818,6 +835,7 @@
       button.disabled=true;
       try {
         const result=await api(`/api/jobs/${action}`,{method:'POST'});
+        if(action==='retry-all'){jobsPage=0;failedPage=0;}
         await refreshDownloads();
         if(action==='pause-all')showToast(result.pausando?`Pausa solicitada para ${result.pausando} download(s); os demais foram pausados.`:`${result.pausados} download(s) pausado(s).`);
         else if(action==='resume-all')showToast(result.erros?`${result.retomados} download(s) despausado(s); ${result.erros} não puderam ser retomados.`:`${result.retomados} download(s) despausado(s).`);
@@ -867,6 +885,8 @@
     $('#retry-all').addEventListener('click',event=>bulkJobAction('retry-all',event.currentTarget));
     $('#completed-prev').addEventListener('click',()=>loadCompletedJobs(completedPage-1));
     $('#completed-next').addEventListener('click',()=>loadCompletedJobs(completedPage+1));
+    $('#failed-prev').addEventListener('click',()=>{failedPage=Math.max(0,failedPage-1);refreshDownloads();});
+    $('#failed-next').addEventListener('click',()=>{failedPage++;refreshDownloads();});
     $('#jobs-prev').addEventListener('click',()=>{jobsPage=Math.max(0,jobsPage-1);refreshDownloads();});
     $('#jobs-next').addEventListener('click',()=>{jobsPage++;refreshDownloads();});
     $('#movie-prev').addEventListener('click',()=>{filePages.movies=Math.max(0,filePages.movies-1);renderFilePage('movies');});

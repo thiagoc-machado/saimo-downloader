@@ -1190,15 +1190,15 @@ def jobs(req: Request, pagina: int = 0, limite: int = 25):
     limite = max(1, min(100, limite))
     with session() as con:
         total = con.execute(
-            "SELECT COUNT(*) FROM jobs WHERE hidden=0 AND status!='concluido'"
+            "SELECT COUNT(*) FROM jobs WHERE hidden=0 AND status NOT IN ('concluido','erro')"
         ).fetchone()[0]
         paginas = (total + limite - 1) // limite
         pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
-            "SELECT * FROM jobs WHERE hidden=0 AND status!='concluido' ORDER BY CASE status "
+            "SELECT * FROM jobs WHERE hidden=0 AND status NOT IN ('concluido','erro') ORDER BY CASE status "
             "WHEN 'baixando' THEN 0 WHEN 'resolvendo' THEN 1 WHEN 'pausando' THEN 2 "
             "WHEN 'cancelando' THEN 3 WHEN 'fila' THEN 4 WHEN 'pausado' THEN 5 "
-            "WHEN 'erro' THEN 6 WHEN 'cancelado' THEN 7 ELSE 8 END, "
+            "WHEN 'cancelado' THEN 6 ELSE 7 END, "
             "id DESC LIMIT ? OFFSET ?", (limite, pagina * limite))]
         active_rows = [dict(row) for row in con.execute(
             "SELECT * FROM jobs WHERE hidden=0 AND status IN "
@@ -1210,6 +1210,26 @@ def jobs(req: Request, pagina: int = 0, limite: int = 25):
         counts = {row["status"]: row["total"] for row in
                   con.execute("SELECT status,COUNT(*) AS total FROM jobs WHERE hidden=0 GROUP BY status")}
     return {"jobs": rows, "ativos": active_rows, "counts": counts, "total": total, "pagina": pagina,
+            "limite": limite, "paginas": paginas}
+
+
+@app.get("/api/jobs/failed")
+def failed_jobs(req: Request, pagina: int = 0, limite: int = 25):
+    checar(req)
+    pagina = max(0, pagina)
+    limite = max(1, min(50, limite))
+    with session() as con:
+        total = con.execute(
+            "SELECT COUNT(*) FROM jobs WHERE hidden=0 AND status='erro'").fetchone()[0]
+        paginas = (total + limite - 1) // limite
+        pagina = min(pagina, max(0, paginas - 1))
+        rows = [dict(row) for row in con.execute(
+            "SELECT * FROM jobs WHERE hidden=0 AND status='erro' "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limite, pagina * limite))]
+        for row in rows:
+            row.pop("diagnostico", None)
+    return {"jobs": rows, "total": total, "pagina": pagina,
             "limite": limite, "paginas": paginas}
 
 
