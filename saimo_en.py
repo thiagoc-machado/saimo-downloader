@@ -18,7 +18,7 @@ import zipfile
 from io import BytesIO
 from pathlib import Path
 from typing import Callable, Iterable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 import saimo_core as core
@@ -53,12 +53,49 @@ IGNORAR_HEADERS = {"host", "content-length", "range", "connection", "accept-enco
 IGNORAR_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".woff", ".woff2")
 PROVEDORES_BAIXADOR = ("vidlink", "capture", "vidsrc", "vixsrc")
 
+_BASE_OK: str | None = None
+
 
 class ResolveError(Exception):
     def __init__(self, code: str, detalhe: str = ""):
         super().__init__(f"{code}: {detalhe}"[:300])
         self.code = code
 
+
+# ------------------------------------------------------------------ proxy
+
+def _bases_proxy() -> list[str]:
+    vistos: list[str] = []
+    for base in (_BASE_OK, os.getenv("SAIMO_EN_PROXY_BASE", ""), getattr(core, "PROXY", ""),
+                 "https://saimo-tv.com.br", "https://saimo-tv.pages.dev"):
+        base = (base or "").rstrip("/")
+        if base and base not in vistos:
+            vistos.append(base)
+    return vistos
+
+
+def _proxificar(url: str, referer: str | None = None) -> list[str]:
+    alvos = []
+    for base in _bases_proxy():
+        alvo = f"{base}/api/proxy?url={quote(url, safe='')}"
+        if referer:
+            alvo += f"&referer={quote(referer, safe='')}"
+        alvos.append(alvo)
+    return alvos
+
+
+def _marcar_base(alvo: str) -> None:
+    global _BASE_OK
+    partes = urlparse(alvo)
+    if partes.scheme and partes.netloc:
+        _BASE_OK = f"{partes.scheme}://{partes.netloc}"
+
+
+def _ja_proxied(url: str) -> bool:
+    return any(url.startswith(base) for base in _bases_proxy())
+
+
+# ------------------------------------------------------------------ utilidades
 
 def _get(url: str, referer: str | None = None, **kw) -> requests.Response:
     headers = {"User-Agent": UA, "Accept": "*/*"}
@@ -117,11 +154,6 @@ def _com_token(url: str, query: str) -> str:
     if "h=1" not in url:
         url += "&h=1" if "?" in url else "?h=1"
     return url
-
-
-def _ja_proxied(url: str) -> bool:
-    base = getattr(core, "PROXY", "")
-    return bool(base) and url.startswith(base)
 
 
 def _varrer_midias(obj, achados: list | None = None) -> list[str]:
@@ -400,7 +432,7 @@ def _testar_playlist(url: str, referer: str, control) -> bool:
 
 
 def _resolver_playlist(embed: str, token: str, control) -> dict | None:
-    """Direto, depois pelo proxy do saimo, depois pelo navegador."""
+    """Direto, depois por cada base de proxy conhecida, depois pelo navegador."""
     ident = urlparse(embed).path.rstrip("/").split("/")[-1]
     if not ident.isdigit():
         return None
@@ -412,14 +444,10 @@ def _resolver_playlist(embed: str, token: str, control) -> dict | None:
     for url, referer in provas[:6]:
         if _testar_playlist(url, referer, control):
             return {"url": url, "headers": _cabecalho_midia(referer, "https://vixsrc.to")}
-    prox = getattr(core, "prox", None)
-    if callable(prox):
-        for url, referer in provas[:6]:
-            try:
-                alvo = prox(url, referer)
-            except Exception:
-                continue
+    for url, referer in provas[:6]:
+        for alvo in _proxificar(url, referer):
             if _testar_playlist(alvo, "https://vixsrc.to/", control):
+                _marcar_base(alvo)
                 return {"url": alvo,
                         "headers": _cabecalho_midia("https://vixsrc.to/", "https://vixsrc.to")}
     return None
@@ -955,44 +983,40 @@ def _baixar_requests(cand: dict, temporary: Path, progress, control) -> bool:
 
 
 def _baixar_proxy(cand: dict, temporary: Path, progress, control) -> bool:
-    if _ja_proxied(str(cand["url"])):
-        return False
-    prox = getattr(core, "prox", None)
-    if not callable(prox):
+    url = str(cand["url"])
+    if _ja_proxied(url):
         return False
     referer = (cand.get("headers") or {}).get("Referer")
-    try:
-        alvo = prox(str(cand["url"]), referer)
-    except Exception:
-        return False
-    if not alvo:
-        return False
-    cab = {"Accept": "*/*", "User-Agent": UA}
-    for tentativa in range(1, 3):
-        try:
-            with requests.get(alvo, headers=cab, stream=True, timeout=(10, 60)) as resposta:
-                if resposta.status_code not in (200, 206):
-                    if tentativa < 2:
-                        time.sleep(_espera(resposta.headers.get("retry-after"), tentativa))
-                        continue
-                    return False
-                tipo = (resposta.headers.get("Content-Type") or "").lower()
-                if tipo.startswith("text/") or "json" in tipo:
-                    return False
-                total = int(resposta.headers.get("content-length") or 0)
-                feito = 0
-                with temporary.open("wb") as arquivo:
-                    for pedaco in resposta.iter_content(1 << 16):
-                        control.checkpoint()
-                        if pedaco:
-                            arquivo.write(pedaco)
-                            feito += len(pedaco)
-                            progress(feito, total or feito, feito, total or feito)
-                return temporary.is_file() and temporary.stat().st_size > 0
-        except (requests.RequestException, OSError):
-            if tentativa >= 2:
-                return False
-            time.sleep(_espera(None, tentativa))
+    for alvo in _proxificar(url, referer):
+        for tentativa in range(1, 3):
+            try:
+                with requests.get(alvo, headers={"Accept": "*/*", "User-Agent": UA},
+                                  stream=True, timeout=(10, 60)) as resposta:
+                    if resposta.status_code not in (200, 206):
+                        if tentativa < 2:
+                            time.sleep(_espera(resposta.headers.get("retry-after"), tentativa))
+                            continue
+                        break
+                    tipo = (resposta.headers.get("Content-Type") or "").lower()
+                    if tipo.startswith("text/") or "json" in tipo:
+                        break
+                    total = int(resposta.headers.get("content-length") or 0)
+                    feito = 0
+                    with temporary.open("wb") as arquivo:
+                        for pedaco in resposta.iter_content(1 << 16):
+                            control.checkpoint()
+                            if pedaco:
+                                arquivo.write(pedaco)
+                                feito += len(pedaco)
+                                progress(feito, total or feito, feito, total or feito)
+                    if temporary.is_file() and temporary.stat().st_size > 0:
+                        _marcar_base(alvo)
+                        return True
+                    break
+            except (requests.RequestException, OSError):
+                if tentativa >= 2:
+                    break
+                time.sleep(_espera(None, tentativa))
     return False
 
 
@@ -1082,16 +1106,14 @@ def baixar_ytdlp(cand: dict, output_base: str, progress, control) -> str | None:
     if ESPERA_DOWNLOAD > 0:
         time.sleep(ESPERA_DOWNLOAD)
     if hls:
-        prox = getattr(core, "prox", None)
-        if callable(prox) and not _ja_proxied(str(cand["url"])):
-            try:
-                alvo_prox = prox(str(cand["url"]), (cand.get("headers") or {}).get("Referer"))
-            except Exception:
-                alvo_prox = None
-            if alvo_prox and _baixar_ffmpeg(cand, temporary, progress, control, alvo_prox):
-                os.replace(temporary, final)
-                return str(final)
-            temporary.unlink(missing_ok=True)
+        if not _ja_proxied(str(cand["url"])):
+            for alvo_prox in _proxificar(str(cand["url"]),
+                                         (cand.get("headers") or {}).get("Referer")):
+                if _baixar_ffmpeg(cand, temporary, progress, control, alvo_prox):
+                    _marcar_base(alvo_prox)
+                    os.replace(temporary, final)
+                    return str(final)
+                temporary.unlink(missing_ok=True)
         if _baixar_ffmpeg(cand, temporary, progress, control):
             os.replace(temporary, final)
             return str(final)
@@ -1196,20 +1218,21 @@ def diagnostico(tmdb: int, kind: str, season: int = 1, episode: int = 1) -> int:
     class Controle:
         def checkpoint(self): pass
 
-    rota = _vixsrc_rota(kind, tmdb, season, episode)
+    print(json.dumps({"bases_proxy": _bases_proxy()}))
     try:
-        r = requests.get(rota, headers={"User-Agent": UA, "Referer": "https://vixsrc.to/"},
+        r = requests.get(_vixsrc_rota(kind, tmdb, season, episode),
+                         headers={"User-Agent": UA, "Referer": "https://vixsrc.to/"},
                          timeout=TIMEOUT)
-        print(json.dumps({"vixsrc_api": r.status_code, "corpo": r.text[:160]}))
+        print(json.dumps({"vixsrc_api": r.status_code}))
         embed = urljoin("https://vixsrc.to/", str(r.json().get("src") or ""))
         ident = urlparse(embed).path.rstrip("/").split("/")[-1]
         token = urlparse(embed).query
         direto = f"https://vixsrc.to/playlist/{ident}?{token}&h=1"
         print(json.dumps({"direto": _testar_playlist(direto, embed, Controle())}))
-        prox = getattr(core, "prox", None)
-        if callable(prox):
-            print(json.dumps({"proxy": _testar_playlist(prox(direto, embed),
-                                                        "https://vixsrc.to/", Controle())}))
+        for base in _bases_proxy():
+            alvo = f"{base}/api/proxy?url={quote(direto, safe='')}&referer={quote(embed, safe='')}"
+            print(json.dumps({f"proxy:{base}": _testar_playlist(alvo, "https://vixsrc.to/",
+                                                                Controle())}))
         try:
             achado = _playlist_no_navegador(embed, Controle())
             print(json.dumps({"navegador": bool(achado)}))
