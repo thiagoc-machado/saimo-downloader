@@ -392,7 +392,7 @@
           refreshSeasons();
           seasonLabel.append(season);
           const episodeLabel = document.createElement('label'); episodeLabel.className = 'field'; episodeLabel.id = 'episode-field'; episodeLabel.append(document.createTextNode('Episódios'));
-          const episodeInput = document.createElement('input'); episodeInput.id = 'episodes'; episodeInput.value = 'primeiro'; episodeInput.placeholder = '1-3,5 ou todos'; episodeInput.setAttribute('aria-label', 'Episódios a baixar');
+          const episodeInput = document.createElement('input'); episodeInput.id = 'episodes'; episodeInput.value = '1'; episodeInput.placeholder = '1-3,5 ou todos'; episodeInput.setAttribute('aria-label', 'Episódios a baixar');
           episodeLabel.append(episodeInput);
           const updateScopeFields = () => { seasonLabel.hidden = scope.value === 'serie'; episodeLabel.hidden = scope.value !== 'episodios'; };
           scope.addEventListener('change', updateScopeFields); updateScopeFields();
@@ -622,9 +622,10 @@
         for(const job of result.jobs){
           const row=document.createElement('div');row.className='completed-row';
           const title=document.createElement('span');title.className='completed-title';title.textContent=job.titulo;title.title=job.titulo;
-          const created=document.createElement('time');created.className='completed-date';created.textContent=job.criado||'';
-          if(job.criado)created.dateTime=job.criado;
-          row.append(title,created);list.append(row);
+          const completedAt=job.concluido_em||job.criado;
+          const date=document.createElement('time');date.className='completed-date';date.textContent=completedAt||'';
+          if(completedAt)date.dateTime=completedAt;
+          row.append(title,date);list.append(row);
           if(job.aviso){const warning=document.createElement('div');warning.className='completed-warning';warning.textContent=job.aviso;row.append(warning);}
         }
         const pages=Number(result.paginas)||0;
@@ -743,16 +744,20 @@
         const jobData = await api(`/api/jobs?pagina=${jobsPage}&limite=25`);
         jobsPage=Number(jobData.pagina)||0;jobsTotal=Number(jobData.total)||0;
         const jobPages=Number(jobData.paginas)||0;
+        const completedCount=Number(jobData.counts?.concluido||0);
+        const completedCountChanged=completedTotal!==completedCount;
+        const newCompletion=completedTotal>=0&&completedCount>completedTotal;
+        if(newCompletion)completedPage=0;
         $('#jobs-page').textContent=jobsTotal?`Página ${jobsPage+1} de ${jobPages} · ${jobsTotal.toLocaleString('pt-BR')} itens`:'0 itens';
         $('#jobs-prev').disabled=jobsPage<=0;
         $('#jobs-next').disabled=jobsPage+1>=jobPages;
         const now = Date.now();
         const tasks = [];
         if (!destinationLoaded) tasks.push(api('/api/config').then(config => { $('#destination').textContent = `Pasta: ${config.pasta}`; destinationLoaded = true; }));
-        if (!lastFilesRefresh || now - lastFilesRefresh > 15000) tasks.push(api('/api/arquivos').then(data => { renderFiles(data.arquivos); lastFilesRefresh = Date.now(); }));
+        if (!lastFilesRefresh || now - lastFilesRefresh > 15000 || newCompletion) tasks.push(api('/api/arquivos').then(data => { renderFiles(data.arquivos,newCompletion); lastFilesRefresh = Date.now(); }));
         if (now-lastStorageRefresh>30000) tasks.push(api('/api/storage').then(data => { renderStorage(data); lastStorageRefresh=Date.now(); }));
         await Promise.all(tasks);
-        if(completedTotal!==Number(jobData.counts?.concluido||0))await loadCompletedJobs(completedPage);
+        if(completedCountChanged)await loadCompletedJobs(completedPage);
         const jobs = $('#jobs'), jobsScroll=$('.job-list-scroll'), jobsScrollTop=jobsScroll.scrollTop; jobs.replaceChildren();
         let totalSpeed=0;const jobMetrics=new Map(),jobsForMetrics=new Map();
         for(const job of [...(jobData.ativos||[]),...jobData.jobs])jobsForMetrics.set(Number(job.id),job);
@@ -820,10 +825,11 @@
       } catch(error) { alert(error.message); }
       finally { button.disabled=false; }
     }
-    function renderFiles(entries) {
+    function renderFiles(entries, resetPosition=false) {
       fileEntries=entries;
-      const movieScroll=$('#movie-files').closest('.file-table-scroll').scrollTop;
-      const seriesScroll=$('#series-files').closest('.file-table-scroll').scrollTop;
+      if(resetPosition){filePages.movies=0;filePages.series=0;}
+      const movieScroll=resetPosition?0:$('#movie-files').closest('.file-table-scroll').scrollTop;
+      const seriesScroll=resetPosition?0:$('#series-files').closest('.file-table-scroll').scrollTop;
       renderFilePage('movies');renderFilePage('series');
       $('#movie-files').closest('.file-table-scroll').scrollTop=movieScroll;
       $('#series-files').closest('.file-table-scroll').scrollTop=seriesScroll;

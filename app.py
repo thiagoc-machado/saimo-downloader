@@ -178,7 +178,7 @@ def preparar_armazenamento() -> None:
         con.execute("""CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
-            task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
+            concluido_em TEXT, task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
             item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT)""")
         columns = {row[1] for row in con.execute("PRAGMA table_info(jobs)")}
         if "task_json" not in columns:
@@ -193,6 +193,9 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE jobs ADD COLUMN hidden INTEGER DEFAULT 0")
         if "aviso" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN aviso TEXT")
+        if "concluido_em" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN concluido_em TEXT")
+        con.execute("UPDATE jobs SET concluido_em=criado WHERE status='concluido' AND concluido_em IS NULL")
         if "diagnostico" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN diagnostico TEXT")
         con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_item_status ON jobs(item_id,status)")
@@ -652,7 +655,7 @@ def worker() -> None:
                 if result:
                     phase = "finalizando arquivo"
                     relative = os.path.relpath(result, core.DESTINO)
-                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL WHERE id=?",
+                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,concluido_em=CURRENT_TIMESTAMP WHERE id=?",
                                 (relative, aviso, job_id))
                 else:
                     error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
@@ -1239,8 +1242,9 @@ def completed_jobs(req: Request, pagina: int = 0, limite: int = 25):
         paginas = (total + limite - 1) // limite
         pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
-            "SELECT id,titulo,arquivo,criado,aviso FROM jobs "
-            "WHERE hidden=0 AND status='concluido' ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT id,titulo,arquivo,concluido_em,criado,aviso FROM jobs "
+            "WHERE hidden=0 AND status='concluido' "
+            "ORDER BY COALESCE(concluido_em,criado) DESC,id DESC LIMIT ? OFFSET ?",
             (limite, pagina * limite))]
     return {"jobs": rows, "total": total, "pagina": pagina,
             "limite": limite, "paginas": paginas}
@@ -1532,10 +1536,16 @@ def files(req: Request):
         for name in names:
             if name.lower().endswith((".mp4", ".mkv")):
                 path = os.path.join(root, name)
-                result.append({"nome": os.path.relpath(path, core.DESTINO),
-                               "tamanho": os.path.getsize(path),
-                               "url": ticket_media(os.path.relpath(path, core.DESTINO))})
-    return {"arquivos": sorted(result, key=lambda entry: entry["nome"].casefold())}
+                try:
+                    stats = os.stat(path)
+                except OSError:
+                    continue
+                relative = os.path.relpath(path, core.DESTINO)
+                result.append({"nome": relative, "tamanho": stats.st_size,
+                               "modificado": stats.st_mtime,
+                               "url": ticket_media(relative)})
+    return {"arquivos": sorted(result,
+                               key=lambda entry: (-entry["modificado"], entry["nome"].casefold()))}
 
 
 def media_path(relative: str) -> str:
