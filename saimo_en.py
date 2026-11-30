@@ -1230,9 +1230,10 @@ def diagnostico(tmdb: int, kind: str, season: int = 1, episode: int = 1) -> int:
         direto = f"https://vixsrc.to/playlist/{ident}?{token}&h=1"
         print(json.dumps({"direto": _testar_playlist(direto, embed, Controle())}))
         for base in _bases_proxy():
-            alvo = f"{base}/api/proxy?url={quote(direto, safe='')}&referer={quote(embed, safe='')}"
-            print(json.dumps({f"proxy:{base}": _testar_playlist(alvo, "https://vixsrc.to/",
-                                                                Controle())}))
+            alvo = (f"{base}/api/proxy?url={quote(direto, safe='')}"
+                    f"&referer={quote(embed, safe='')}")
+            print(json.dumps({f"proxy:{base}":
+                              _testar_playlist(alvo, "https://vixsrc.to/", Controle())}))
         try:
             achado = _playlist_no_navegador(embed, Controle())
             print(json.dumps({"navegador": bool(achado)}))
