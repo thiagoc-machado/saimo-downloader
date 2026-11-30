@@ -799,6 +799,13 @@
             if(isOriginal){addRetry('Outro servidor',{outro_servidor:true});addRetry('Outra qualidade',{outra_qualidade:true});}
             addRetry('Tentar novamente');card.append(actions);failedJobs.append(card);continue;
           }
+          if(job.status==='cancelado'){
+            card.append(top);
+            const actions=document.createElement('div');actions.className='job-actions';
+            const retry=document.createElement('button');retry.type='button';retry.className='job-action';retry.textContent='Tentar novamente';retry.addEventListener('click',async()=>{retry.disabled=true;try{await api(`/api/jobs/${job.id}/retry`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({})});jobsPage=0;await refreshDownloads();showToast('Download cancelado voltou à fila.');}catch(error){alert(error.message);retry.disabled=false;}});
+            const remove=document.createElement('button');remove.type='button';remove.className='job-action danger';remove.textContent='Excluir e apagar dados';remove.addEventListener('click',async()=>{if(!confirm(`Excluir "${job.titulo}" da lista e apagar os dados parciais?`))return;remove.disabled=true;try{await api(`/api/jobs/${job.id}`,{method:'DELETE'});await refreshDownloads();showToast('Download cancelado removido e dados apagados.');}catch(error){alert(error.message);remove.disabled=false;}});
+            actions.append(retry,remove);card.append(actions);jobs.append(card);continue;
+          }
           const percent=Math.max(0,Math.min(100,Number(job.pct)||0));const metric=jobMetrics.get(Number(job.id));
           const bytesDone=Number(job.bytes_done)||0,bytesTotal=Number(job.bytes_total)||0;
           const unknownProgress=job.status==='baixando'&&bytesTotal===0&&percent===0;

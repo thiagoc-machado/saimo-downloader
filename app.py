@@ -1419,35 +1419,43 @@ async def retry_job(req: Request, job_id: int):
     if not isinstance(body, dict):
         body = {}
     task = None
-    with session() as con:
-        row = con.execute("SELECT titulo,status,task_json FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "download não encontrado")
-        if row["status"] != "erro":
-            raise HTTPException(409, "só é possível tentar novamente downloads com erro")
-        try:
-            payload = json.loads(row["task_json"] or "")
-            sources = payload["sources"]
-            output_base = payload["output_base"]
-            if not isinstance(sources, list) or not sources or not isinstance(output_base, str):
-                raise ValueError("payload inválido")
-            if body.get("outro_servidor") and payload.get("version") == "orig":
-                payload["provider_offset"] = int(payload.get("provider_offset") or 0) + 1
-                con.execute("UPDATE jobs SET task_json=? WHERE id=?",
-                            (json.dumps(payload), job_id))
-            if body.get("outra_qualidade") and payload.get("version") == "orig":
-                current_quality = int(payload.get("max_h") or 1080)
-                payload["max_h"] = {1080: 720, 720: 480, 480: 1080}.get(current_quality, 720)
-                con.execute("UPDATE jobs SET task_json=? WHERE id=?",
-                            (json.dumps(payload), job_id))
-            task = (job_id, row["titulo"], sources, output_base)
-        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-            raise HTTPException(409, "dados do download não permitem nova tentativa")
-        updated = con.execute(
-            "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,bytes_done=0,bytes_total=0,arquivo=NULL "
-            "WHERE id=? AND status='erro'", (job_id,)).rowcount
-        if not updated:
-            raise HTTPException(409, "o download mudou de estado; atualize a lista")
+    with controle_lock:
+        with session() as con:
+            row = con.execute("SELECT titulo,status,task_json FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "download não encontrado")
+            retry_status = row["status"]
+            if retry_status not in ("erro", "cancelado"):
+                raise HTTPException(409, "só é possível tentar novamente downloads com erro ou cancelados")
+            try:
+                payload = json.loads(row["task_json"] or "")
+                sources = payload["sources"]
+                output_base = payload["output_base"]
+                if not isinstance(sources, list) or not sources or not isinstance(output_base, str):
+                    raise ValueError("payload inválido")
+                if retry_status == "cancelado":
+                    output_path = Path(output_base).expanduser().resolve()
+                    download_root = Path(core.DESTINO).resolve()
+                    if output_path == download_root or not output_path.is_relative_to(download_root):
+                        raise ValueError("caminho fora da pasta de destino")
+                    limpar_dados_job(output_base)
+                if body.get("outro_servidor") and payload.get("version") == "orig":
+                    payload["provider_offset"] = int(payload.get("provider_offset") or 0) + 1
+                    con.execute("UPDATE jobs SET task_json=? WHERE id=?",
+                                (json.dumps(payload), job_id))
+                if body.get("outra_qualidade") and payload.get("version") == "orig":
+                    current_quality = int(payload.get("max_h") or 1080)
+                    payload["max_h"] = {1080: 720, 720: 480, 480: 1080}.get(current_quality, 720)
+                    con.execute("UPDATE jobs SET task_json=? WHERE id=?",
+                                (json.dumps(payload), job_id))
+                task = (job_id, row["titulo"], sources, output_base)
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                raise HTTPException(409, "dados do download não permitem nova tentativa")
+            updated = con.execute(
+                "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL "
+                "WHERE id=? AND status=?", (job_id, retry_status)).rowcount
+            if not updated:
+                raise HTTPException(409, "o download mudou de estado; atualize a lista")
     enfileirar(task)
     return {"ok": True, "status": "fila"}
 
@@ -1490,13 +1498,27 @@ def cancel_job(req: Request, job_id: int):
 @app.delete("/api/jobs/{job_id}")
 def delete_job(req: Request, job_id: int):
     checar(req)
-    with session() as con:
-        row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "job não encontrado")
-        if row["status"] in ("fila", "resolvendo", "baixando", "pausando", "pausado", "cancelando"):
-            raise HTTPException(409, "não é possível apagar um download em andamento")
-        con.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+    with controle_lock:
+        with session() as con:
+            row = con.execute("SELECT status,task_json FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "job não encontrado")
+            if row["status"] in ("fila", "resolvendo", "baixando", "pausando", "pausado", "cancelando"):
+                raise HTTPException(409, "não é possível apagar um download em andamento")
+            if row["status"] == "cancelado":
+                try:
+                    payload = json.loads(row["task_json"] or "")
+                    output_base = payload["output_base"]
+                    if not isinstance(output_base, str):
+                        raise ValueError("caminho inválido")
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    raise HTTPException(409, "dados do download não permitem limpeza segura")
+                output_path = Path(output_base).expanduser().resolve()
+                download_root = Path(core.DESTINO).resolve()
+                if output_path == download_root or not output_path.is_relative_to(download_root):
+                    raise HTTPException(409, "caminho do download fora da pasta de destino")
+                limpar_dados_job(output_base)
+            con.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     return {"ok": True}
 
 
