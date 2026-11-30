@@ -178,7 +178,7 @@ def preparar_armazenamento() -> None:
         con.execute("""CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
-            concluido_em TEXT, task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
+            concluido_em TEXT, erro_em TEXT, task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
             item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT)""")
         columns = {row[1] for row in con.execute("PRAGMA table_info(jobs)")}
         if "task_json" not in columns:
@@ -196,10 +196,26 @@ def preparar_armazenamento() -> None:
         if "concluido_em" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN concluido_em TEXT")
         con.execute("UPDATE jobs SET concluido_em=criado WHERE status='concluido' AND concluido_em IS NULL")
+        if "erro_em" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN erro_em TEXT")
         if "diagnostico" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN diagnostico TEXT")
+        for row in con.execute(
+                "SELECT id,criado,diagnostico FROM jobs WHERE status='erro' AND erro_em IS NULL").fetchall():
+            error_at = row["criado"]
+            try:
+                captured_at = json.loads(row["diagnostico"] or "{}").get("capturado_em")
+                if captured_at:
+                    error_time = datetime.fromisoformat(str(captured_at).replace("Z", "+00:00"))
+                    if error_time.tzinfo:
+                        error_time = error_time.astimezone(timezone.utc).replace(tzinfo=None)
+                    error_at = error_time.isoformat(sep=" ", timespec="microseconds")
+            except (AttributeError, TypeError, ValueError):
+                pass
+            con.execute("UPDATE jobs SET erro_em=? WHERE id=?", (error_at, row["id"]))
         con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_item_status ON jobs(item_id,status)")
         con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_hidden_status_id ON jobs(hidden,status,id DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_hidden_status_error ON jobs(hidden,status,erro_em DESC,id DESC)")
         con.executescript("""
         CREATE TABLE IF NOT EXISTS catalog_sync_status(
           id INTEGER PRIMARY KEY CHECK(id=1), status TEXT NOT NULL DEFAULT 'ocioso',
@@ -278,10 +294,10 @@ def preparar_armazenamento() -> None:
                     limpar_dados_job(payload["output_base"])
                     con.execute("UPDATE jobs SET status='cancelado',pct=0 WHERE id=?", (row["id"],))
                     continue
-                con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL WHERE id=?", (row["id"],))
+                con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL,erro_em=NULL WHERE id=?", (row["id"],))
                 enfileirar(task)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-                con.execute("UPDATE jobs SET status='erro',erro=? WHERE id=?",
+                con.execute("UPDATE jobs SET status='erro',erro=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
                             ("job antigo sem dados para recuperação; enfileire novamente", row["id"]))
 
 
@@ -578,7 +594,7 @@ def worker() -> None:
                 diagnostic = _salvar_diagnostico_job(
                     con, job_id, title, task_data, phase, error_message,
                     attempts=[{"fase": phase, "erro": error_message}])
-                con.execute("UPDATE jobs SET status='erro',aviso=NULL,erro=?,diagnostico=? WHERE id=?",
+                con.execute("UPDATE jobs SET status='erro',aviso=NULL,erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
                             (error_message, diagnostic, job_id))
                 con.commit()
                 continue
@@ -655,14 +671,14 @@ def worker() -> None:
                 if result:
                     phase = "finalizando arquivo"
                     relative = os.path.relpath(result, core.DESTINO)
-                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,concluido_em=CURRENT_TIMESTAMP WHERE id=?",
+                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,concluido_em=CURRENT_TIMESTAMP,erro_em=NULL WHERE id=?",
                                 (relative, aviso, job_id))
                 else:
                     error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
                     diagnostic = _salvar_diagnostico_job(
                         con, job_id, title, task_data, phase, error_message,
                     attempts=attempts or _tentativas_do_erro(error_message, phase))
-                    con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=? WHERE id=?",
+                    con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
                                 (_sanitizar_diagnostico_texto(error_message, 1000), diagnostic, job_id))
                 con.commit()
         except core.DownloadPaused:
@@ -691,7 +707,7 @@ def worker() -> None:
                     con, job_id, title, task_data, phase, error_message,
                     attempts=attempts or _tentativas_do_erro(error_message, phase),
                     exception_type=type(exc).__name__, traceback_text=traceback.format_exc())
-                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=? WHERE id=?",
+                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
                             (error_message[:200], diagnostic, job_id))
             con.commit()
         finally:
@@ -1225,7 +1241,7 @@ def failed_jobs(req: Request, pagina: int = 0, limite: int = 25):
         pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
             "SELECT * FROM jobs WHERE hidden=0 AND status='erro' "
-            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            "ORDER BY erro_em DESC,id DESC LIMIT ? OFFSET ?",
             (limite, pagina * limite))]
         for row in rows:
             row.pop("diagnostico", None)
@@ -1320,10 +1336,10 @@ def resume_all_jobs(req: Request):
             try:
                 payload = json.loads(row["task_json"] or "")
                 task = (int(row["id"]), row["titulo"], payload["sources"], payload["output_base"])
-                con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL WHERE id=?", (row["id"],))
+                con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL,erro_em=NULL WHERE id=?", (row["id"],))
                 tasks.append(task)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-                con.execute("UPDATE jobs SET status='erro',erro=? WHERE id=?",
+                con.execute("UPDATE jobs SET status='erro',erro=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
                             ("dados do download não permitem retomada", row["id"]))
                 errors += 1
     for task in tasks:
@@ -1350,7 +1366,7 @@ def retry_all_jobs(req: Request):
                     raise ValueError("payload inválido")
                 job_id = int(row["id"])
                 updated = con.execute(
-                    "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,bytes_done=0,bytes_total=0,arquivo=NULL "
+                    "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,bytes_done=0,bytes_total=0,arquivo=NULL "
                     "WHERE id=? AND status='erro'", (job_id,)
                 ).rowcount
                 if updated:
@@ -1403,7 +1419,7 @@ def resume_job(req: Request, job_id: int):
             task = (job_id, row["titulo"], payload["sources"], payload["output_base"])
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             raise HTTPException(409, "dados do download não permitem retomada")
-        con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL WHERE id=?", (job_id,))
+        con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL,erro_em=NULL WHERE id=?", (job_id,))
     if task:
         enfileirar(task)
     return {"ok": True, "status": "fila"}
@@ -1452,7 +1468,7 @@ async def retry_job(req: Request, job_id: int):
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                 raise HTTPException(409, "dados do download não permitem nova tentativa")
             updated = con.execute(
-                "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL "
+                "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL "
                 "WHERE id=? AND status=?", (job_id, retry_status)).rowcount
             if not updated:
                 raise HTTPException(409, "o download mudou de estado; atualize a lista")
