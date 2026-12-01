@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Sincroniza catálogo EN (áudio original) a partir do TMDb.
+"""Sincroniza o catálogo EN com os títulos publicados pela API do VixSrc.
 
-Grava em `items`/`episodes` com fontes em cascata (vidsrc -> capture) na chave
-`orig`. Reaproveita fichas existentes do catálogo PT. Compatível com
-sync_catalog.main(args, cancel_event).
+O VixSrc define quais filmes e séries entram no catálogo. O TMDb completa os
+metadados e a lista de episódios. Reaproveita fichas existentes do catálogo PT.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -29,6 +29,7 @@ API_KEY = os.getenv("SAIMO_TMDB_API_KEY", "").strip()
 IDIOMA = "en"
 PAUSA = 0.28
 UA = "saimo-en/1.0"
+VIXSRC = "https://vixsrc.to"
 CANCEL: threading.Event | None = None
 
 
@@ -44,7 +45,7 @@ def _con() -> sqlite3.Connection:
       titulo_norm TEXT NOT NULL, ano TEXT NOT NULL DEFAULT '', letra TEXT,
       pedaco INTEGER DEFAULT 0, poster TEXT, generos TEXT DEFAULT '',
       sinopse TEXT DEFAULT '', fontes TEXT DEFAULT '{}', eps INTEGER DEFAULT 0,
-      tmdb_id INTEGER, atores TEXT DEFAULT '', destaque INTEGER DEFAULT 0,
+      tmdb_id INTEGER, atores TEXT DEFAULT '', diretores TEXT DEFAULT '', destaque INTEGER DEFAULT 0,
       idioma TEXT DEFAULT 'pt', UNIQUE(tipo,titulo,ano));
     CREATE TABLE IF NOT EXISTS episodes(
       item_id INTEGER NOT NULL,temp INTEGER NOT NULL,ep INTEGER NOT NULL,
@@ -56,6 +57,8 @@ def _con() -> sqlite3.Connection:
     columns = {row[1] for row in con.execute("PRAGMA table_info(items)")}
     if "idioma" not in columns:
         con.execute("ALTER TABLE items ADD COLUMN idioma TEXT DEFAULT 'pt'")
+    if "diretores" not in columns:
+        con.execute("ALTER TABLE items ADD COLUMN diretores TEXT DEFAULT ''")
     return con
 
 
@@ -78,7 +81,7 @@ def _norm(texto: str) -> str:
 
 
 def _tmdb(caminho: str, *, cache_con: sqlite3.Connection | None = None, **params) -> dict:
-    params.setdefault("language", "pt-BR")
+    params.setdefault("language", "en-US")
     cache_params = {key: value for key, value in params.items() if key != "api_key"}
     cache_key = sha256(json.dumps([caminho, cache_params], sort_keys=True,
                                   ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -116,11 +119,82 @@ def _tmdb(caminho: str, *, cache_con: sqlite3.Connection | None = None, **params
             owner.close()
 
 
+def _vixsrc_registros(payload: object) -> list:
+    """Aceita lista direta ou os wrappers JSON mais comuns de endpoints de catálogo."""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for chave in ("results", "result", "data", "items", "list", "catalog",
+                  "titles", "entries", "ids", "movies", "shows", "tv"):
+        if chave in payload:
+            registros = _vixsrc_registros(payload[chave])
+            if registros:
+                return registros
+    if any(chave in payload for chave in
+           ("tmdb_id", "tmdbId", "tmdb", "imdb_id", "imdbId", "imdb", "id")):
+        return [payload]
+    # Alguns feeds representam o catálogo como um objeto indexado pelo ID.
+    registros = []
+    for chave, valor in payload.items():
+        if re.fullmatch(r"(?:tt\d+|\d+)", str(chave), re.IGNORECASE):
+            registros.append({"id": chave, **(valor if isinstance(valor, dict) else {})})
+    return registros
+
+
+def _vixsrc_lista(tipo: str) -> list:
+    resposta = requests.get(f"{VIXSRC}/api/list/{tipo}", params={"lang": IDIOMA},
+                           headers={"accept": "application/json", "user-agent": UA},
+                           timeout=(5, 30))
+    resposta.raise_for_status()
+    try:
+        payload = resposta.json()
+    except ValueError as exc:
+        raise RuntimeError(f"A API do VixSrc retornou JSON inválido para {tipo}") from exc
+    registros = _vixsrc_registros(payload)
+    if not registros and payload not in ([], {}, None):
+        raise RuntimeError(f"Formato inesperado na lista {tipo} da API do VixSrc")
+    return registros
+
+
+def _id_tmdb(con: sqlite3.Connection, registro: object, tipo: str) -> int | None:
+    """Extrai um ID TMDb ou converte um IMDb ID pela rota /find do TMDb."""
+    imdb = None
+    candidatos = []
+    if isinstance(registro, (str, int)):
+        candidatos.append(registro)
+    elif isinstance(registro, dict):
+        for chave in ("tmdb_id", "tmdbId", "tmdb", "id_tmdb", "tmdbid"):
+            if registro.get(chave) is not None:
+                candidatos.append(registro[chave])
+        for chave in ("imdb_id", "imdbId", "imdb", "imdbID"):
+            if registro.get(chave):
+                imdb = str(registro[chave]).strip()
+                break
+        if registro.get("id") is not None:
+            candidatos.append(registro["id"])
+
+    for candidato in candidatos:
+        valor = str(candidato).strip()
+        if re.fullmatch(r"\d+", valor):
+            return int(valor)
+        if re.fullmatch(r"tt\d+", valor, re.IGNORECASE):
+            imdb = valor
+            break
+    if not imdb:
+        return None
+
+    encontrados = _tmdb(f"find/{imdb}", cache_con=con, external_source="imdb_id")
+    resultados = encontrados.get("movie_results" if tipo == "f" else "tv_results") or []
+    return int(resultados[0]["id"]) if resultados and resultados[0].get("id") else None
+
+
 def _fonte(kind: str, tmdb: int, season: int = 0, episode: int = 0) -> list[dict]:
     base = {"kind": kind, "tmdb": tmdb}
     if season:
         base |= {"season": season, "episode": episode}
-    return [{"provider": "vidsrc", **base}, {"provider": "capture", **base}]
+    return [{"provider": "vixsrc", **base}, {"provider": "vidlink", **base},
+            {"provider": "vidsrc", **base}, {"provider": "capture", **base}]
 
 
 def _capa(con: sqlite3.Connection, item_id: int, caminho: str | None) -> None:
@@ -141,22 +215,37 @@ def _upsert(con: sqlite3.Connection, tipo: str, dados: dict, destaque: int) -> i
     generos = ", ".join(g.get("name", "") for g in dados.get("genres") or []
                         if isinstance(g, dict) and g.get("name"))
     sinopse = str(dados.get("overview") or "").strip()
+    credits = (dados.get("credits") or {})
+    atores = list(dict.fromkeys(
+        person.get("name", "").strip() for person in (credits.get("cast") or [])[:12]
+        if isinstance(person, dict) and person.get("name")))
+    diretores = list(dict.fromkeys(
+        person.get("name", "").strip() for person in (credits.get("crew") or [])
+        if isinstance(person, dict) and person.get("job") == "Director" and person.get("name")))
+    if tipo == "s" and not diretores:
+        diretores = list(dict.fromkeys(
+            person.get("name", "").strip() for person in dados.get("created_by") or []
+            if isinstance(person, dict) and person.get("name")))
     fontes_map = {"orig": _fonte("movie" if tipo == "f" else "tv", int(dados["id"]))}
     fontes = json.dumps(fontes_map, ensure_ascii=False)
     con.execute("""INSERT INTO items(tipo,titulo,titulo_norm,ano,letra,generos,sinopse,
-                     tmdb_id,destaque,idioma,fontes)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                     tmdb_id,atores,diretores,destaque,idioma,fontes)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(tipo,titulo,ano) DO UPDATE SET
                      idioma = CASE WHEN instr(',' || ifnull(items.idioma,'') || ',', ',en,') = 0
                                    THEN trim(ifnull(items.idioma,'') || ',en', ',')
                                    ELSE items.idioma END,
                      tmdb_id = excluded.tmdb_id""",
                 (tipo, titulo, norm, ano, letra, generos, sinopse,
-                 int(dados["id"]), destaque, IDIOMA, fontes))
+                 int(dados["id"]), json.dumps(atores, ensure_ascii=False),
+                 json.dumps(diretores, ensure_ascii=False), destaque, IDIOMA, fontes))
     linha = con.execute("SELECT id,fontes FROM items WHERE tipo=? AND titulo=? AND ano=?",
                         (tipo, titulo, ano)).fetchone()
     if not linha:
         return None
+    con.execute("UPDATE items SET atores=?,diretores=? WHERE id=?",
+                (json.dumps(atores, ensure_ascii=False),
+                 json.dumps(diretores, ensure_ascii=False), linha["id"]))
     mapa = {}
     try:
         mapa = json.loads(linha["fontes"] or "{}")
@@ -188,38 +277,27 @@ def _episodios(con: sqlite3.Connection, item_id: int, tmdb: int, temporadas: int
                 continue
             fontes = json.dumps({"orig": _fonte("tv", tmdb, temporada, numero)},
                                 ensure_ascii=False)
-            con.execute("""INSERT OR IGNORE INTO episodes(item_id,temp,ep,versao,fontes)
-                           VALUES(?,?,?,'orig',?)""", (item_id, temporada, numero, fontes))
+            con.execute("""INSERT INTO episodes(item_id,temp,ep,versao,fontes)
+                           VALUES(?,?,?,'orig',?)
+                           ON CONFLICT(item_id,temp,ep,versao) DO UPDATE SET
+                             fontes=excluded.fontes""",
+                        (item_id, temporada, numero, fontes))
             total += 1
         con.commit()
         time.sleep(pausa)
     return total
 
 
-def _lista(caminho: str, paginas: int, cache_con: sqlite3.Connection | None = None,
-           pausa: float = PAUSA, **params) -> list[dict]:
-    saida: list[dict] = []
-    for pagina in range(1, paginas + 1):
-        if _cancelado():
-            break
-        try:
-            dados = _tmdb(caminho, cache_con=cache_con, page=pagina, **params)
-        except requests.RequestException:
-            raise
-        resultados = dados.get("results") or []
-        if not resultados:
-            break
-        saida.extend(resultados)
-        time.sleep(pausa)
-    return saida
-
-
 def main(args=None, cancel_event: threading.Event | None = None) -> dict:
     global CANCEL
     CANCEL = cancel_event or threading.Event()
     args = args or argparse.Namespace()
-    limite = int(getattr(args, "limite", 300) or 300)
-    paginas = max(1, min(20, int(getattr(args, "paginas", 8) or 8)))
+    limite_config = getattr(args, "limite", None)
+    if limite_config is None:
+        limite_config = os.getenv("SAIMO_EN_CATALOG_LIMIT", "300")
+    limite = int(limite_config)
+    if limite < 0:
+        raise ValueError("SAIMO_EN_CATALOG_LIMIT deve ser zero ou maior")
     temporadas_max = int(getattr(args, "temporadas", 20) or 20)
     pausa = float(getattr(args, "pausa", PAUSA) or PAUSA)
     so_capas = bool(getattr(args, "somente_capas", False))
@@ -234,48 +312,65 @@ def main(args=None, cancel_event: threading.Event | None = None) -> dict:
       ultima_concluida TEXT, erro TEXT, cancelar INTEGER NOT NULL DEFAULT 0);
     INSERT OR IGNORE INTO catalog_sync_status_en(id,status) VALUES(1,'ocioso');
     """)
-    _status(con, status="executando", fase="Preparando", atual="Coletando do TMDb",
+    _status(con, status="executando", fase="Preparando", atual="Conectando ao VixSrc",
             processados=0, total=0, feed=0, feeds=2, iniciado=datetime.now().isoformat(),
             finalizado=None, erro=None, cancelar=0)
 
     try:
         if not TOKEN and not API_KEY:
-            raise RuntimeError("Configure SAIMO_TMDB_TOKEN ou SAIMO_TMDB_API_KEY para sincronizar o catálogo EN")
+            raise RuntimeError("Configure SAIMO_TMDB_TOKEN ou SAIMO_TMDB_API_KEY para completar os metadados do catálogo EN")
         alvos: list[tuple[str, dict]] = []
         if not so_capas:
-            filmes = _lista("discover/movie", paginas, pausa=pausa, with_original_language=IDIOMA,
-                            sort_by="popularity.desc", include_adult="false", cache_con=con)
+            _status(con, atual="Buscando lista de filmes no VixSrc", feed=1)
+            filmes = _vixsrc_lista("movie")
+            _status(con, atual="Buscando lista de séries no VixSrc", feed=2)
+            series = _vixsrc_lista("tv")
+            if not filmes and not series:
+                raise RuntimeError("A API do VixSrc retornou as listas de filmes e séries vazias")
             alvos += [("f", d) for d in filmes]
-            series = _lista("discover/tv", paginas, pausa=pausa, with_original_language=IDIOMA,
-                            sort_by="popularity.desc", include_adult="false", cache_con=con)
             alvos += [("s", d) for d in series]
-            alvos = alvos[:limite]
+            if limite:
+                alvos = alvos[:limite]
 
-        _status(con, fase="Gravando", total=len(alvos), feed=1)
+        _status(con, fase="Completando dados no TMDb", atual="Preparando títulos",
+                total=len(alvos), feed=2)
         inseridos = 0
-        for indice, (tipo, bruto) in enumerate(alvos, 1):
+        for indice, (tipo, registro) in enumerate(alvos, 1):
             if _cancelado():
                 break
-            _status(con, atual=f"{bruto.get('title') or bruto.get('name')}",
+            titulo_feed = (registro.get("title") or registro.get("name") or registro.get("title_en")
+                           if isinstance(registro, dict) else registro)
+            _status(con, atual=str(titulo_feed or "Resolvendo ID do VixSrc"),
                     processados=indice)
             try:
-                detalhe = _tmdb(f"{'movie' if tipo == 'f' else 'tv'}/{bruto['id']}", cache_con=con)
-            except (requests.RequestException, KeyError):
+                tmdb_id = _id_tmdb(con, registro, tipo)
+                if tmdb_id is None:
+                    continue
+                detalhe = _tmdb(f"{'movie' if tipo == 'f' else 'tv'}/{tmdb_id}",
+                                cache_con=con, append_to_response="credits")
+            except (requests.RequestException, KeyError, ValueError, TypeError):
                 continue
-            destaque = 1 if float(bruto.get("popularity") or 0) > 80 else 0
+            destaque = 1 if float((registro.get("popularity") or 0)
+                                  if isinstance(registro, dict) else 0) > 80 else 0
             item_id = _upsert(con, tipo, detalhe, destaque)
             if item_id:
                 inseridos += 1
                 if tipo == "s":
-                    _episodios(con, item_id, int(bruto["id"]),
+                    _episodios(con, item_id, tmdb_id,
                                min(int(detalhe.get("number_of_seasons") or 1), temporadas_max), pausa)
             time.sleep(pausa)
 
         if so_capas:
             _status(con, fase="Capas", feed=2)
-            for linha in con.execute("SELECT id,tmdb_id,tipo FROM items "
-                                     "WHERE instr(idioma,'en')>0 AND (poster IS NULL OR poster='') "
-                                     "AND tmdb_id IS NOT NULL LIMIT ?", (limite,)):
+            query = ("SELECT id,tmdb_id,tipo FROM items "
+                     "WHERE instr(idioma,'en')>0 AND (poster IS NULL OR poster='') "
+                     "AND tmdb_id IS NOT NULL")
+            if limite:
+                query += " LIMIT ?"
+                capas = con.execute(query, (limite,))
+            else:
+                capas = con.execute(query)
+            for linha in capas:
                 try:
                     d = _tmdb(f"{'movie' if linha['tipo'] == 'f' else 'tv'}/{linha['tmdb_id']}", cache_con=con)
                     _capa(con, int(linha["id"]), d.get("poster_path"))
@@ -299,8 +394,7 @@ def main(args=None, cancel_event: threading.Event | None = None) -> dict:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="sincroniza catálogo EN")
-    ap.add_argument("--limite", type=int, default=300)
-    ap.add_argument("--paginas", type=int, default=8)
+    ap.add_argument("--limite", type=int, default=None)
     ap.add_argument("--temporadas", type=int, default=20)
     ap.add_argument("--pausa", type=float, default=PAUSA)
     ap.add_argument("--somente-capas", action="store_true")

@@ -13,6 +13,7 @@
     .tabs{display:flex;gap:5px}.tab,.select,.search{border:1px solid var(--line);background:var(--panel);border-radius:9px;color:var(--text);padding:9px 12px}.tab.active{background:var(--accent);border-color:var(--accent);color:#071714;font-weight:700}
     .search{flex:1;min-width:120px;outline:none}.search:focus,.select:focus{border-color:var(--accent)}.select{max-width:145px}
     .en-kind-filter{display:flex;gap:7px;margin:0 0 17px}.en-kind-filter[hidden]{display:none}.en-kind-filter button{border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--muted);padding:7px 14px;font-size:13px}.en-kind-filter button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#071714;font-weight:700}
+    .catalog-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:7px}.filter-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px 15px;margin-top:18px}.filter-field{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}.filter-field input{width:100%;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 10px;color:var(--text);outline:none}.filter-field input:focus{border-color:var(--accent)}
     main{max-width:1440px;margin:auto;padding:24px 50px 70px 22px}.heading{display:flex;justify-content:space-between;align-items:end;margin:2px 0 17px}.heading h2{font-size:21px;margin:0}.subtle{color:var(--muted);font-size:13px}
     .alphabet-rail{position:fixed;z-index:4;right:max(calc((100vw - 1440px)/2 + 5px),5px);top:50%;transform:translateY(-50%);display:flex;flex-direction:column;align-items:center;gap:1px;max-height:82vh;overflow-y:auto;overscroll-behavior:contain;padding:5px 3px;border:1px solid var(--line);border-radius:11px;background:#191e25eF;backdrop-filter:blur(10px);scrollbar-width:none}.alphabet-rail[hidden]{display:none}.alphabet-rail::-webkit-scrollbar{display:none}.alphabet-letter{width:23px;height:21px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--accent);font-size:11px;font-weight:700;line-height:21px}.alphabet-letter:hover:not(:disabled),.alphabet-letter.active{background:var(--accent);color:#071714}.alphabet-letter:disabled{color:#56616d;cursor:default}.alphabet-letter:focus-visible{outline:2px solid var(--accent);outline-offset:1px}.grid{scroll-margin-top:78px}
     .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:16px}.card{min-width:0;overflow:hidden;border:1px solid #252d36;border-radius:11px;background:var(--panel);transition:transform .16s,border-color .16s;cursor:pointer}.card:hover{transform:translateY(-3px);border-color:var(--accent)}
@@ -34,6 +35,7 @@
     @media(max-width:760px){.toolbar{flex-wrap:wrap;padding:11px 14px;gap:9px}.brand{margin-right:auto}.search{order:3;flex-basis:100%}.select{max-width:none}.grid{grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:11px}main{padding:19px 35px 50px 14px}.alphabet-rail{right:2px;padding:4px 2px}.alphabet-letter{width:19px;height:19px;line-height:19px;font-size:10px}.download-layout,.file-tables{grid-template-columns:1fr;gap:23px}.download-summary{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:18px}.credits{padding:14px;font-size:11px}.credits img{width:56px}}
     .detail-hero.without-poster{grid-template-columns:minmax(0,1fr)}
     @media(max-width:480px){.modal-content{padding:17px}.detail-hero{grid-template-columns:82px minmax(0,1fr);gap:13px;padding-right:20px}.detail-hero.without-poster{grid-template-columns:minmax(0,1fr)}.detail-poster{width:82px}.episode-row{grid-template-columns:38px minmax(0,1fr)}}
+    @media(max-width:760px){#catalog-section .heading{align-items:flex-start;flex-direction:column;gap:12px}.catalog-actions{justify-content:flex-start}.filter-grid{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
@@ -51,7 +53,7 @@
   <nav id="alphabet-rail" class="alphabet-rail" aria-label="Ir para títulos por letra" hidden></nav>
   <main>
     <section id="catalog-section">
-      <div class="heading"><div><h2 id="catalog-heading">Catálogo</h2><div id="catalog-count" class="subtle">Carregando catálogo…</div></div><div><button id="catalog-sync-button" class="btn primary" type="button">Atualizar catálogo BR</button><button id="en-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo EN</button><button id="en-sync-cancel" class="btn danger" type="button" hidden>Interromper EN</button></div></div>
+      <div class="heading"><div><h2 id="catalog-heading">Catálogo</h2><div id="catalog-count" class="subtle">Carregando catálogo…</div></div><div class="catalog-actions"><button id="catalog-filter-open" class="btn" type="button">Filtros</button><button id="catalog-filter-clear" class="btn" type="button" disabled>Limpar filtros</button><button id="catalog-sync-button" class="btn primary" type="button">Atualizar catálogo BR</button><button id="en-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo EN</button><button id="en-sync-cancel" class="btn danger" type="button" hidden>Interromper EN</button></div></div>
       <nav id="en-kind-filter" class="en-kind-filter" aria-label="Filtrar catálogo EN por tipo" hidden><button type="button" data-en-kind="" aria-pressed="true">Tudo</button><button type="button" data-en-kind="f" aria-pressed="false">Filmes</button><button type="button" data-en-kind="s" aria-pressed="false">Séries</button></nav>
       <div id="en-sync-state" class="sync-progress" hidden><div class="job-metrics"><span id="en-sync-phase">Pronto para sincronizar.</span><span id="en-sync-count"></span></div><div class="bar"><i id="en-sync-bar" style="width:0%"></i></div><p id="en-sync-current" class="notice"></p><p id="en-sync-error" class="job-error" hidden></p></div>
       <div id="grid" class="grid"></div><div id="empty" class="empty" hidden></div>
@@ -92,6 +94,18 @@
     </section>
   </main>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <dialog id="catalog-filter-dialog" aria-labelledby="catalog-filter-title"><button id="catalog-filter-close" class="close" aria-label="Fechar">×</button><div class="modal-content">
+    <h2 id="catalog-filter-title">Filtros do catálogo</h2>
+    <p class="modal-desc">Combine os campos que quiser. A busca ignora acentos e diferenças entre maiúsculas e minúsculas. Elenco e direção dependem dos créditos TMDb disponíveis.</p>
+    <div class="filter-grid">
+      <label class="filter-field" for="filter-actor">Ator ou atriz<input id="filter-actor" type="search" autocomplete="off" placeholder="Ex.: Fernanda Montenegro"></label>
+      <label class="filter-field" for="filter-director">Diretor ou diretora<input id="filter-director" type="search" autocomplete="off" placeholder="Ex.: Fernando Meirelles"></label>
+      <label class="filter-field" for="filter-genre">Gênero<input id="filter-genre" type="search" autocomplete="off" placeholder="Ex.: comédia"></label>
+      <label class="filter-field" for="filter-year">Ano<input id="filter-year" type="search" inputmode="numeric" autocomplete="off" placeholder="Ex.: 2024"></label>
+      <label class="filter-field" for="filter-overview">Sinopse contém<input id="filter-overview" type="search" autocomplete="off" placeholder="Palavra ou expressão"></label>
+    </div>
+    <div class="modal-actions"><button id="catalog-filter-reset" class="btn" type="button">Limpar filtros</button><button id="catalog-filter-cancel" class="btn" type="button">Cancelar</button><button id="catalog-filter-apply" class="btn primary" type="button">OK</button></div>
+  </div></dialog>
   <dialog id="catalog-sync-dialog"><button id="catalog-sync-close" class="close" aria-label="Fechar">×</button><div class="modal-content">
     <h2>Atualizar catálogo</h2>
     <p id="catalog-sync-description" class="modal-desc">A atualização consulta os feeds do catálogo, atualiza fontes, adiciona títulos e episódios novos, remove títulos que já não aparecem nos feeds completos e baixa capas pendentes. A primeira varredura pode levar horas.</p>
@@ -122,7 +136,7 @@
     <div class="fields"><label class="field" for="en-quality">Qualidade máxima<select id="en-quality"><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label><label class="field"><input id="en-subtitle" type="checkbox" checked> Buscar legenda PT-BR no OpenSubtitles</label></div>
     <p class="notice">A legenda será gravada ao lado do vídeo quando existir. Se não houver, o vídeo termina sem ela e a aba Downloads mostrará um aviso.</p>
     <section class="episode-guide"><h3 class="detail-section-title">Se não funcionar</h3><p class="notice">Na aba Downloads, você poderá tentar outro servidor, outra qualidade ou repetir o download.</p><div class="fields"><label class="field" for="en-server-offset">Servidor<select id="en-server-offset"><option value="0">Automático</option><option value="1">Começar pelo outro servidor</option></select></label><button id="en-lower-quality" class="btn" type="button">Escolher outra qualidade</button></div></section>
-    <div class="modal-actions"><button id="en-download-cancel" class="btn" type="button">Voltar</button><button id="en-download-confirm" class="btn primary" type="button">Confirmar e acompanhar em Downloads</button></div>
+    <div class="modal-actions"><button id="en-download-cancel" class="btn" type="button">Voltar</button><button id="en-download-confirm" class="btn primary" type="button">Confirmar</button></div>
   </div></dialog>
   <dialog id="job-diagnostic-dialog" aria-labelledby="job-diagnostic-title"><button id="job-diagnostic-close" class="close" aria-label="Fechar">×</button><div class="modal-content">
     <h2 id="job-diagnostic-title">Diagnóstico do download</h2>
@@ -147,6 +161,7 @@
     let token = localStorage.getItem('saimo-token') || '';
     let page = 0, total = 0, loading = false, queryGeneration = 0, selectedItem = null, searchTimer;
     let selectedLetter = '', pendingLetterScroll = false, alphabetCounts = {}, enKind = '';
+    const catalogFilters = {actor:'', director:'', genre:'', year:'', overview:''};
     let noveltyPage = 0, noveltyTotalAdded = 0, noveltyTotalRemoved = 0, noveltyLoading = false;
     let syncStartedAt = 0, activeTab = 'catalog', lastSyncStatus = null;
     let refreshingDownloads = false, lastFilesRefresh = 0, destinationLoaded = false;
@@ -168,6 +183,38 @@
     }
     function message(target, text) { target.textContent = text; }
     function catalogKind() { return activeTab === 'en' ? enKind : $('#kind').value; }
+    function countCatalogFilters() {
+      return Object.values(catalogFilters).filter(Boolean).length +
+        ($('#search').value.trim() ? 1 : 0) + ($('#kind').value ? 1 : 0) + (enKind ? 1 : 0) + (selectedLetter ? 1 : 0);
+    }
+    function updateCatalogFilterControls() {
+      const count = countCatalogFilters();
+      $('#catalog-filter-clear').disabled = count === 0;
+      $('#catalog-filter-open').textContent = count ? `Filtros (${count})` : 'Filtros';
+    }
+    function readCatalogFilterDialog() {
+      return {actor:$('#filter-actor').value.trim(), director:$('#filter-director').value.trim(),
+        genre:$('#filter-genre').value.trim(), year:$('#filter-year').value.trim(),
+        overview:$('#filter-overview').value.trim()};
+    }
+    function writeCatalogFilterDialog(filters=catalogFilters) {
+      $('#filter-actor').value=filters.actor; $('#filter-director').value=filters.director;
+      $('#filter-genre').value=filters.genre; $('#filter-year').value=filters.year;
+      $('#filter-overview').value=filters.overview;
+    }
+    function clearCatalogFilters() {
+      Object.assign(catalogFilters,{actor:'',director:'',genre:'',year:'',overview:''});
+      clearTimeout(searchTimer); writeCatalogFilterDialog(); $('#search').value=''; $('#kind').value=''; enKind='';
+      updateEnKindFilter(); selectedLetter=''; pendingLetterScroll=false; updateAlphabetSelection();
+      updateCatalogFilterControls(); resetCatalog(); loadAlphabetIndex();
+      $('#catalog-filter-dialog').close();
+    }
+    function applyCatalogFilters() {
+      Object.assign(catalogFilters,readCatalogFilterDialog());
+      selectedLetter=''; pendingLetterScroll=false; updateAlphabetSelection();
+      updateCatalogFilterControls(); $('#catalog-filter-dialog').close(); resetCatalog();
+    }
+    function openCatalogFilters() { writeCatalogFilterDialog(); $('#catalog-filter-dialog').showModal(); }
     function updateEnKindFilter() {
       document.querySelectorAll('[data-en-kind]').forEach(button => {
         button.setAttribute('aria-pressed', String(button.dataset.enKind === enKind));
@@ -193,7 +240,7 @@
           button.classList.toggle('active', selectedLetter === letter);
           button.addEventListener('click', () => {
             if (selectedLetter === letter) { $('#grid').scrollIntoView({behavior:'smooth',block:'start'}); return; }
-            selectedLetter = letter; pendingLetterScroll = true; updateAlphabetSelection(); resetCatalog();
+            selectedLetter = letter; pendingLetterScroll = true; updateAlphabetSelection(); updateCatalogFilterControls(); resetCatalog();
           });
           rail.append(button);
         }
@@ -228,6 +275,8 @@
       loading = true; const generation = queryGeneration; $('#more').disabled = true; $('#more').textContent = 'Carregando…';
       try {
         const params = new URLSearchParams({q: $('#search').value.trim(), tipo: catalogKind(), pagina: String(page), limite: '60', idioma: activeTab === 'en' ? 'en' : 'pt'});
+        for(const [key,value] of Object.entries({ator:catalogFilters.actor,diretor:catalogFilters.director,
+          genero:catalogFilters.genre,ano:catalogFilters.year,sinopse:catalogFilters.overview})) if(value)params.set(key,value);
         if (selectedLetter) params.set('letra', selectedLetter);
         const result = await api(`/api/items?${params}`);
         if (generation !== queryGeneration) return;
@@ -362,8 +411,10 @@
         if (selectedItem.poster) { poster.src = selectedItem.poster; poster.alt = `Pôster de ${selectedItem.titulo}`; }
         poster.onerror = () => { poster.hidden = true; $('#detail-hero').classList.add('without-poster'); };
         const cast = Array.isArray(selectedItem.atores) ? selectedItem.atores : [];
-        $('#detail-cast').textContent = cast.length ? `Elenco: ${cast.join(', ')}` : '';
-        $('#detail-cast').hidden = !cast.length;
+        const directors = Array.isArray(selectedItem.diretores) ? selectedItem.diretores : [];
+        $('#detail-cast').textContent = [cast.length ? `Elenco: ${cast.join(', ')}` : '',
+          directors.length ? `Direção: ${directors.join(', ')}` : ''].filter(Boolean).join(' · ');
+        $('#detail-cast').hidden = !cast.length && !directors.length;
         $('#synopsis').textContent = selectedItem.sinopse || ''; $('#synopsis').hidden = !selectedItem.sinopse;
         renderMovieStreams(selectedItem.fontes || {});
         renderEpisodeGuide(selectedItem.episodios || []);
@@ -424,8 +475,8 @@
       try {
         await api('/api/download', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body)});
         pendingDownloadBody = null;
-        $('#en-download-dialog').close(); $('#details').close(); showTab('downloads');
-        showToast('Mídia adicionada à fila. Acompanhe em Downloads.');
+        $('#en-download-dialog').close(); $('#details').close();
+        showToast('Mídia adicionada à fila de downloads.');
         refreshCardBadges([Number(selectedItem.id)]);
       } catch (error) { alert(error.message); }
       finally { $('#en-download-confirm').disabled = false; }
@@ -497,6 +548,7 @@
       $('#en-sync-cancel').hidden = true;
       document.querySelectorAll('.tab').forEach(button => button.classList.toggle('active', button.dataset.tab === name));
       document.querySelectorAll('.tab').forEach(button => { if(button.dataset.tab===name)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current'); });
+      updateCatalogFilterControls();
       if(name==='downloads')refreshDownloads();
       else if(name==='novelties')loadNovelties(true);
       else if(catalogChanged || enteringCatalog) { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();resetCatalog();loadAlphabetIndex(); }
@@ -945,13 +997,20 @@
     $('#movie-next').addEventListener('click',()=>{filePages.movies++;renderFilePage('movies');});
     $('#series-prev').addEventListener('click',()=>{filePages.series=Math.max(0,filePages.series-1);renderFilePage('series');});
     $('#series-next').addEventListener('click',()=>{filePages.series++;renderFilePage('series');});
-    $('#kind').addEventListener('change', () => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();resetCatalog();loadAlphabetIndex(); }); $('#more').addEventListener('click', loadPage);
+    $('#kind').addEventListener('change', () => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();updateCatalogFilterControls();resetCatalog();loadAlphabetIndex(); }); $('#more').addEventListener('click', loadPage);
     document.querySelectorAll('[data-en-kind]').forEach(button => button.addEventListener('click', () => {
       if (enKind === button.dataset.enKind) return;
       enKind = button.dataset.enKind; updateEnKindFilter(); selectedLetter=''; pendingLetterScroll=false;
-      updateAlphabetSelection(); resetCatalog(); loadAlphabetIndex();
+      updateAlphabetSelection(); updateCatalogFilterControls(); resetCatalog(); loadAlphabetIndex();
     }));
-    $('#search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer=setTimeout(() => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();resetCatalog(); },300); });
+    $('#search').addEventListener('input', () => { updateCatalogFilterControls(); clearTimeout(searchTimer); searchTimer=setTimeout(() => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();updateCatalogFilterControls();resetCatalog(); },300); });
+    $('#catalog-filter-open').addEventListener('click',openCatalogFilters);
+    $('#catalog-filter-clear').addEventListener('click',clearCatalogFilters);
+    $('#catalog-filter-reset').addEventListener('click',clearCatalogFilters);
+    $('#catalog-filter-apply').addEventListener('click',applyCatalogFilters);
+    $('#catalog-filter-cancel').addEventListener('click',()=>$('#catalog-filter-dialog').close());
+    $('#catalog-filter-close').addEventListener('click',()=>$('#catalog-filter-dialog').close());
+    $('#catalog-filter-dialog').addEventListener('keydown',event=>{if(event.key==='Enter'&&event.target.matches('input')){event.preventDefault();applyCatalogFilters();}});
     $('#close').addEventListener('click', () => $('#details').close()); $('#cancel').addEventListener('click', () => $('#details').close());
     const returnToDetails=()=>{pendingDownloadBody=null;$('#en-download-dialog').close();if(selectedItem)$('#details').showModal();};
     $('#en-download-dialog').addEventListener('close',()=>{if(pendingDownloadBody){pendingDownloadBody=null;if(selectedItem)$('#details').showModal();}});

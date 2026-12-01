@@ -414,7 +414,7 @@ def criar(con: sqlite3.Connection) -> None:
       titulo_norm TEXT NOT NULL, ano TEXT NOT NULL DEFAULT '', letra TEXT,
       pedaco INTEGER DEFAULT 0, poster TEXT, generos TEXT DEFAULT '',
       sinopse TEXT DEFAULT '', fontes TEXT DEFAULT '{}', eps INTEGER DEFAULT 0,
-      tmdb_id INTEGER, atores TEXT DEFAULT '', idioma TEXT DEFAULT 'pt',
+      tmdb_id INTEGER, atores TEXT DEFAULT '', diretores TEXT DEFAULT '', idioma TEXT DEFAULT 'pt',
       destaque INTEGER DEFAULT 0, UNIQUE(tipo, titulo, ano));
     CREATE TABLE IF NOT EXISTS episodes(
       item_id INTEGER NOT NULL, temp INTEGER NOT NULL, ep INTEGER NOT NULL,
@@ -454,6 +454,8 @@ def criar(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE items ADD COLUMN tmdb_id INTEGER")
     if "atores" not in columns:
         con.execute("ALTER TABLE items ADD COLUMN atores TEXT DEFAULT ''")
+    if "diretores" not in columns:
+        con.execute("ALTER TABLE items ADD COLUMN diretores TEXT DEFAULT ''")
     if "idioma" not in columns:
         con.execute("ALTER TABLE items ADD COLUMN idioma TEXT DEFAULT 'pt'")
     status_columns = {row[1] for row in con.execute("PRAGMA table_info(catalog_sync_status)")}

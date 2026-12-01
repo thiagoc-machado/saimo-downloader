@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,6 +77,18 @@ def condicao_letra(letter: str) -> tuple[str, list[str]]:
         ranges.append("(titulo_norm>=? AND titulo_norm<?)")
         values.extend((low, high))
     return "(" + " OR ".join(ranges) + ")", values
+
+
+def normalizar_busca(value: object) -> str:
+    """Normaliza texto para buscas que ignoram acentos e caixa."""
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return " ".join(text.split())
+
+
+def condicao_texto(coluna: str, termo: str) -> tuple[str, list[str]]:
+    escaped = normalizar_busca(termo).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"normalizar_busca(ifnull({coluna},'')) LIKE ? ESCAPE '\\'", [f"%{escaped}%"]
 
 
 def enfileirar(task: tuple) -> None:
@@ -141,6 +154,7 @@ def db() -> sqlite3.Connection:
     con = sqlite3.connect(DB, timeout=30, check_same_thread=False)
     con.execute("PRAGMA busy_timeout=30000")
     con.execute("PRAGMA synchronous=NORMAL")
+    con.create_function("normalizar_busca", 1, normalizar_busca, deterministic=True)
     con.row_factory = sqlite3.Row
     return con
 
@@ -175,7 +189,7 @@ def preparar_armazenamento() -> None:
           titulo_norm TEXT NOT NULL, ano TEXT NOT NULL DEFAULT '', letra TEXT,
           pedaco INTEGER DEFAULT 0, poster TEXT, generos TEXT DEFAULT '',
           sinopse TEXT DEFAULT '', fontes TEXT DEFAULT '{}', eps INTEGER DEFAULT 0,
-          tmdb_id INTEGER, atores TEXT DEFAULT '',
+          tmdb_id INTEGER, atores TEXT DEFAULT '', diretores TEXT DEFAULT '',
           destaque INTEGER DEFAULT 0, UNIQUE(tipo, titulo, ano));
         CREATE TABLE IF NOT EXISTS episodes(
           item_id INTEGER NOT NULL, temp INTEGER NOT NULL, ep INTEGER NOT NULL,
@@ -192,6 +206,8 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE items ADD COLUMN tmdb_id INTEGER")
         if "atores" not in item_columns:
             con.execute("ALTER TABLE items ADD COLUMN atores TEXT DEFAULT ''")
+        if "diretores" not in item_columns:
+            con.execute("ALTER TABLE items ADD COLUMN diretores TEXT DEFAULT ''")
         con.execute("""CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -767,7 +783,9 @@ def catalog_letters(req: Request, tipo: str = "", idioma: str = "pt"):
 
 @app.get("/api/items")
 def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
-          limite: int = 60, letra: str = "", idioma: str = "pt"):
+          limite: int = 60, letra: str = "", idioma: str = "pt",
+          ator: str = "", diretor: str = "", genero: str = "",
+          ano: str = "", sinopse: str = ""):
     checar(req)
     if idioma not in ("pt", "en", "todos"):
         raise HTTPException(400, "idioma deve ser pt, en ou todos")
@@ -782,13 +800,15 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
         conditions.append(letter_condition)
         values.extend(letter_values)
     if q.strip():
-        term = q.strip().casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        if SEARCH_FTS and len(q.strip()) >= 3:
-            conditions.append("id IN (SELECT rowid FROM item_search WHERE titulo_norm MATCH ?)")
-            values.append('"' + q.strip().replace('"', '""') + '"')
-        else:
-            conditions.append("titulo_norm LIKE ? ESCAPE '\\'")
-            values.append(f"%{term}%")
+        condition, term_values = condicao_texto("titulo", q)
+        conditions.append(condition)
+        values.extend(term_values)
+    for column, term in (("atores", ator), ("diretores", diretor),
+                         ("generos", genero), ("ano", ano), ("sinopse", sinopse)):
+        if term.strip():
+            condition, term_values = condicao_texto(column, term)
+            conditions.append(condition)
+            values.extend(term_values)
     if tipo in ("f", "s"):
         conditions.append("tipo=?")
         values.append(tipo)
@@ -903,7 +923,7 @@ def cancel_catalog_sync(req: Request):
 def _catalog_sync_en_worker() -> None:
     import argparse
     import sync_en
-    args = argparse.Namespace(limite=300, paginas=8, temporadas=20,
+    args = argparse.Namespace(limite=None, temporadas=20,
                               pausa=0.3, somente_capas=False)
     try:
         sync_en.main(args=args, cancel_event=catalog_sync_cancel_en)
@@ -998,7 +1018,7 @@ def catalog_novelties(req: Request, pagina: int = 0, limite: int = 60):
 def enriquecer_detalhes_tmdb(result: dict) -> dict:
     """Busca e guarda detalhes e elenco do TMDb sob demanda, usando o ID das fichas."""
     tmdb_id = result.get("tmdb_id")
-    if not tmdb_id or result.get("atores") or not (TMDB_TOKEN or TMDB_API_KEY):
+    if not tmdb_id or (result.get("atores") and result.get("diretores")) or not (TMDB_TOKEN or TMDB_API_KEY):
         return result
     media_type = "tv" if result.get("tipo") == "s" else "movie"
     params = {"language": "pt-BR", "append_to_response": "credits"}
@@ -1018,6 +1038,14 @@ def enriquecer_detalhes_tmdb(result: dict) -> dict:
         cast = [person.get("name", "").strip()
                 for person in (details.get("credits") or {}).get("cast", [])[:12]
                 if isinstance(person, dict) and person.get("name")]
+        credits = (details.get("credits") or {}).get("crew", [])
+        directors = list(dict.fromkeys(
+            person.get("name", "").strip() for person in credits
+            if isinstance(person, dict) and person.get("job") == "Director" and person.get("name")))
+        if result.get("tipo") == "s" and not directors:
+            directors = list(dict.fromkeys(
+                person.get("name", "").strip() for person in details.get("created_by", [])
+                if isinstance(person, dict) and person.get("name")))
         genres = ", ".join(genre.get("name", "") for genre in details.get("genres", [])
                             if genre.get("name"))
         overview = str(details.get("overview") or "").strip()
@@ -1028,12 +1056,14 @@ def enriquecer_detalhes_tmdb(result: dict) -> dict:
                 generos=CASE WHEN generos IS NULL OR generos='' THEN ? ELSE generos END,
                 sinopse=CASE WHEN sinopse IS NULL OR sinopse='' THEN ? ELSE sinopse END,
                 poster=CASE WHEN poster IS NULL OR poster='' THEN ? ELSE poster END,
-                atores=? WHERE id=?""",
-                (genres, overview, poster, json.dumps(cast, ensure_ascii=False), result["id"]))
+                atores=?, diretores=? WHERE id=?""",
+                (genres, overview, poster, json.dumps(cast, ensure_ascii=False),
+                 json.dumps(directors, ensure_ascii=False), result["id"]))
         result["generos"] = result.get("generos") or genres
         result["sinopse"] = result.get("sinopse") or overview
         result["poster"] = result.get("poster") or poster
         result["atores"] = cast
+        result["diretores"] = directors
     except (requests.RequestException, ValueError, TypeError, AttributeError):
         return result
     return result
@@ -1072,6 +1102,13 @@ def item(req: Request, item_id: int):
         except ValueError:
             actors = []
     result["atores"] = actors if isinstance(actors, list) else []
+    directors = result.get("diretores")
+    if isinstance(directors, str):
+        try:
+            directors = json.loads(directors or "[]")
+        except ValueError:
+            directors = []
+    result["diretores"] = directors if isinstance(directors, list) else []
     return result
 
 
