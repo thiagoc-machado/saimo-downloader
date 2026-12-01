@@ -3,6 +3,9 @@
 
 Devolve candidatos {"url","headers","quality","provider","subs"}. Candidatos de
 captura saem com provider "ytdlp" para o worker usar baixar_ytdlp deste módulo.
+
+O vixsrc abre a página do episódio, lê o masterPlaylist do iframe e devolve
+vídeo + áudio separados; o download muxa os dois com ffmpeg.
 """
 from __future__ import annotations
 
@@ -151,8 +154,8 @@ def _playlists(texto: str, base: str) -> list[str]:
 def _com_token(url: str, query: str) -> str:
     if query and not urlparse(url).query:
         url = f"{url}?{query}"
-    if "h=1" not in url:
-        url += "&h=1" if "?" in url else "?h=1"
+    if "cf=" not in url:
+        url += "&cf=1" if "?" in url else "?cf=1"
     return url
 
 
@@ -409,75 +412,105 @@ def _vixsrc_rota(kind: str, tmdb: int, temporada: int, episodio: int) -> str:
             else f"https://vixsrc.to/api/movie/{tmdb}")
 
 
-def _testar_playlist(url: str, referer: str, control) -> bool:
-    control.checkpoint()
-    cab = {"Accept": "*/*", "Accept-Language": "en-US,en;q=0.9", "User-Agent": UA,
-           "Referer": referer, "Origin": "https://vixsrc.to",
-           "Sec-Fetch-Dest": "video", "Sec-Fetch-Mode": "no-cors",
-           "Sec-Fetch-Site": "same-origin"}
+def _pagina_do_episodio(kind: str, tmdb: int, temporada: int, episodio: int) -> str:
+    if kind == "tv":
+        return f"https://vixsrc.to/tv/{tmdb}/{temporada}/{episodio}?lang=en"
+    return f"https://vixsrc.to/movie/{tmdb}?lang=en"
+
+
+def _fetch_texto(quadro, url: str) -> tuple[int, str]:
+    """Busca dentro do frame, herdando o cookie de clearance do contexto."""
     try:
-        r = requests.get(url, headers=cab, stream=True, timeout=TIMEOUT)
-    except requests.RequestException:
-        return False
-    tipo = (r.headers.get("Content-Type") or "").lower()
-    bom = r.status_code in (200, 206) and "html" not in tipo
-    if bom:
-        try:
-            primeiro = next(r.iter_content(16), b"")
-            bom = b"#EXTM3U" in primeiro or primeiro.startswith(b"#EXT")
-        except requests.RequestException:
-            bom = False
-    r.close()
-    return bom
+        dados = quadro.evaluate(
+            "async (u) => { try { const r = await fetch(u, {credentials: 'include'});"
+            " const t = await r.text(); return {s: r.status, t: t}; }"
+            " catch (e) { return {s: 0, t: ''}; } }", url)
+    except Exception:
+        return 0, ""
+    if not isinstance(dados, dict):
+        return 0, ""
+    return int(dados.get("s") or 0), str(dados.get("t") or "")
 
 
-def _resolver_playlist(embed: str, token: str, control) -> dict | None:
-    """Direto, depois por cada base de proxy conhecida, depois pelo navegador."""
-    ident = urlparse(embed).path.rstrip("/").split("/")[-1]
-    if not ident.isdigit():
-        return None
-    provas = []
-    for host in ("https://vixsrc.to", "https://vixcloud.co"):
-        for sufixo in (f"?{token}&h=1", f"?{token}", "?h=1"):
-            for referer in (embed, "https://vixsrc.to/"):
-                provas.append((f"{host}/playlist/{ident}{sufixo}", referer))
-    for url, referer in provas[:6]:
-        if _testar_playlist(url, referer, control):
-            return {"url": url, "headers": _cabecalho_midia(referer, "https://vixsrc.to")}
-    for url, referer in provas[:6]:
-        for alvo in _proxificar(url, referer):
-            if _testar_playlist(alvo, "https://vixsrc.to/", control):
-                _marcar_base(alvo)
-                return {"url": alvo,
-                        "headers": _cabecalho_midia("https://vixsrc.to/", "https://vixsrc.to")}
-    return None
+def _resolver_playlist(pagina_url: str, control) -> dict | None:
+    """Abre a página, espera o iframe do embed e devolve vídeo + áudio separados.
 
-
-def _playlist_no_navegador(embed: str, control) -> dict | None:
-    ident = urlparse(embed).path.rstrip("/").split("/")[-1]
-    token = urlparse(embed).query
-    if not ident.isdigit() or not token:
-        return None
+    O token do playlist só existe em window.masterPlaylist dentro do iframe, e a
+    rota exige o cookie do Cloudflare. O parâmetro que funciona é cf=1; h=1
+    devolve 403 text/html.
+    """
     _vaga_captura()
     ctx = _abrir_contexto(_obter_browser())
     try:
         pagina = ctx.new_page()
-        _abrir(pagina, embed)
-        pagina.wait_for_timeout(1500)
-        alvo = f"/playlist/{ident}?{token}&h=1"
-        dados = pagina.evaluate(
-            "async (u) => { try { const r = await fetch(u, {credentials: 'include'});"
-            " const t = await r.text(); return {s: r.status, t: t.slice(0, 600)}; }"
-            " catch (e) { return {s: 0, t: ''}; } }", alvo)
-        if isinstance(dados, dict) and dados.get("s") == 200 and "#EXTM3U" in (dados.get("t") or ""):
-            url = f"https://vixsrc.to{alvo}"
-            cab = _cabecalho_midia(embed, "https://vixsrc.to")
-            cookie = _cookies_para(ctx, url)
-            if cookie:
-                cab["Cookie"] = cookie
-            return {"url": url, "headers": cab}
-        return None
+        _abrir(pagina, pagina_url)
+        quadro = None
+        master = None
+        for _ in range(40):
+            control.checkpoint()
+            for candidato in pagina.frames:
+                if "/embed/" not in (candidato.url or ""):
+                    continue
+                try:
+                    achado = candidato.evaluate("() => window.masterPlaylist || null")
+                except Exception:
+                    achado = None
+                if isinstance(achado, dict) and achado.get("url"):
+                    quadro, master = candidato, achado
+                    break
+            if quadro is not None:
+                break
+            pagina.wait_for_timeout(700)
+        if quadro is None or master is None:
+            return None
+
+        consulta = "&".join(f"{k}={quote(str(v))}"
+                            for k, v in (master.get("params") or {}).items() if v)
+        consulta = f"{consulta}&cf=1" if consulta else "cf=1"
+        status, corpo = _fetch_texto(quadro, f"{master['url']}?{consulta}")
+        if status != 200 or "#EXTM3U" not in corpo:
+            return None
+
+        videos: list[tuple[int, str]] = []
+        audios: dict[str, str] = {}
+        linhas = corpo.splitlines()
+        for indice, linha in enumerate(linhas):
+            if linha.startswith("#EXT-X-STREAM-INF") and indice + 1 < len(linhas):
+                resolucao = re.search(r"RESOLUTION=\d+x(\d+)", linha)
+                videos.append((int(resolucao.group(1)) if resolucao else 0,
+                               linhas[indice + 1].strip()))
+            elif linha.startswith("#EXT-X-MEDIA:"):
+                tipo = re.search(r"TYPE=([A-Z]+)", linha)
+                idioma = re.search(r'LANGUAGE="([^"]+)"', linha)
+                uri = re.search(r'URI="([^"]+)"', linha)
+                if tipo and idioma and uri and tipo.group(1) == "AUDIO":
+                    audios.setdefault(idioma.group(1).lower(), uri.group(1))
+
+        videos = [par for par in videos if par[1].startswith("http")]
+        if not videos:
+            return None
+        viaveis = [par for par in videos if 0 < par[0] <= MAX_H] or videos
+        altura, video_url = max(viaveis, key=lambda par: par[0])
+
+        audio_url = (audios.get("eng") or audios.get("en") or audios.get("ita")
+                     or next(iter(audios.values()), None))
+        cab = _cabecalho_midia("https://vixsrc.to/", "https://vixsrc.to")
+        cookie = _cookies_para(ctx, str(master["url"]))
+        if cookie:
+            cab["Cookie"] = cookie
+
+        resultado = {"url": video_url, "headers": cab, "quality": altura or 0,
+                     "provider": "ytdlp", "subs": [], "hls": True, "sem_proxy": True}
+        if audio_url:
+            resultado["audio_url"] = audio_url
+            resultado["audio_headers"] = dict(cab)
+        return resultado
     finally:
+        try:
+            ESTADO_PW.parent.mkdir(parents=True, exist_ok=True)
+            ctx.storage_state(path=str(ESTADO_PW))
+        except Exception:
+            pass
         try:
             ctx.close()
         except Exception:
@@ -508,16 +541,16 @@ def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
     embed = urljoin("https://vixsrc.to/", str(bruto))
     token = urlparse(embed).query
 
-    achado = _resolver_playlist(embed, token, control)
-    if achado:
-        return [_norm(achado["url"], achado["headers"], 1080, "vixsrc")]
-
+    control.checkpoint()
     try:
-        achado = _playlist_no_navegador(embed, control)
-    except ResolveError:
-        achado = None
+        achado = _resolver_playlist(_pagina_do_episodio(kind, tmdb, temporada, episodio), control)
+    except ResolveError as exc:
+        if exc.code in ("capture_browser", "capture_http_429", "capture_timeout"):
+            achado = None
+        else:
+            raise
     if achado:
-        return [_norm(achado["url"], achado["headers"], 1080, "vixsrc")]
+        return [achado]
 
     control.checkpoint()
     try:
@@ -1029,8 +1062,10 @@ def _baixar_ffmpeg(cand: dict, temporary: Path, progress, control, url: str | No
         cmd += ["-rw_timeout", "25000000",
                 "-headers", _format_headers(cand.get("audio_headers") or cab),
                 "-i", str(cand["audio_url"]), "-map", "0:v:0", "-map", "1:a:0"]
-    cmd += ["-c", "copy", "-movflags", "+faststart", "-progress", "pipe:1",
-            "-nostats", str(temporary)]
+    cmd += ["-c", "copy", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
+    if str(temporary).endswith(".mp4.part"):
+        cmd += ["-f", "mp4"]
+    cmd.append(str(temporary))
     duration = float(cand.get("duration") or 0)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, bufsize=1)
@@ -1068,7 +1103,11 @@ def _baixar_ytdlp(cand: dict, alvo: Path, progress, control) -> str | None:
            "%(progress.total_bytes)s %(progress.total_bytes_estimate)s",
            "-f", f"b[height<={cand.get('quality') or MAX_H}]/b",
            "-o", str(alvo) + ".%(ext)s", "--referer", cab.get("Referer", ""),
-           "--add-header", f"Origin: {cab.get('Origin', '')}", cand["url"]]
+           "--add-header", f"Origin: {cab.get('Origin', '')}"]
+    for chave in ("Cookie", "User-Agent"):
+        if cab.get(chave):
+            cmd += ["--add-header", f"{chave}: {cab[chave]}"]
+    cmd.append(cand["url"])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, bufsize=1)
     try:
@@ -1102,11 +1141,12 @@ def baixar_ytdlp(cand: dict, output_base: str, progress, control) -> str | None:
     alvo.parent.mkdir(parents=True, exist_ok=True)
     final = Path(str(alvo) + ".mp4")
     temporary = Path(str(final) + ".part")
-    hls = ".m3u8" in str(cand.get("url", "")).lower() or _ja_proxied(str(cand.get("url", "")))
+    hls = (bool(cand.get("hls")) or ".m3u8" in str(cand.get("url", "")).lower()
+           or _ja_proxied(str(cand.get("url", ""))))
     if ESPERA_DOWNLOAD > 0:
         time.sleep(ESPERA_DOWNLOAD)
     if hls:
-        if not _ja_proxied(str(cand["url"])):
+        if not cand.get("sem_proxy") and not _ja_proxied(str(cand["url"])):
             for alvo_prox in _proxificar(str(cand["url"]),
                                          (cand.get("headers") or {}).get("Referer")):
                 if _baixar_ffmpeg(cand, temporary, progress, control, alvo_prox):
@@ -1218,29 +1258,20 @@ def diagnostico(tmdb: int, kind: str, season: int = 1, episode: int = 1) -> int:
     class Controle:
         def checkpoint(self): pass
 
-    print(json.dumps({"bases_proxy": _bases_proxy()}))
+    pagina = _pagina_do_episodio(kind, tmdb, season, episode)
+    print(json.dumps({"pagina": pagina}))
     try:
-        r = requests.get(_vixsrc_rota(kind, tmdb, season, episode),
-                         headers={"User-Agent": UA, "Referer": "https://vixsrc.to/"},
-                         timeout=TIMEOUT)
-        print(json.dumps({"vixsrc_api": r.status_code}))
-        embed = urljoin("https://vixsrc.to/", str(r.json().get("src") or ""))
-        ident = urlparse(embed).path.rstrip("/").split("/")[-1]
-        token = urlparse(embed).query
-        direto = f"https://vixsrc.to/playlist/{ident}?{token}&h=1"
-        print(json.dumps({"direto": _testar_playlist(direto, embed, Controle())}))
-        for base in _bases_proxy():
-            alvo = (f"{base}/api/proxy?url={quote(direto, safe='')}"
-                    f"&referer={quote(embed, safe='')}")
-            print(json.dumps({f"proxy:{base}":
-                              _testar_playlist(alvo, "https://vixsrc.to/", Controle())}))
-        try:
-            achado = _playlist_no_navegador(embed, Controle())
-            print(json.dumps({"navegador": bool(achado)}))
-        except Exception as exc:
-            print(json.dumps({"navegador": type(exc).__name__}))
-    except (requests.RequestException, ValueError) as exc:
-        print(json.dumps({"vixsrc": type(exc).__name__}))
+        candidato = _resolver_playlist(pagina, Controle())
+    except Exception as exc:
+        print(json.dumps({"navegador": type(exc).__name__}))
+        return 1
+    if not candidato:
+        print(json.dumps({"navegador": "sem_master"}))
+        return 1
+    print(json.dumps({"video": candidato["url"][:110], "quality": candidato.get("quality"),
+                      "audio": bool(candidato.get("audio_url")),
+                      "cookie": bool((candidato.get("headers") or {}).get("Cookie"))}))
+    print(json.dumps({"probe": _validar(candidato)}))
     return 0
 
 
