@@ -804,8 +804,7 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
                     if idioma == "en" else "titulo")
     title_norm_column = ("coalesce(nullif(titulo_en_norm,''),titulo_norm)"
                          if idioma == "en" else "titulo_norm")
-    poster_column = ("coalesce(nullif(poster_en,''),poster)"
-                     if idioma == "en" else "poster")
+    poster_column = "poster_en" if idioma == "en" else "poster"
     if letra.strip():
         letter_condition, letter_values = condicao_letra(letra, title_norm_column)
         conditions.append(letter_condition)
@@ -1100,7 +1099,7 @@ def item(req: Request, item_id: int, idioma: str = "pt"):
     result = enriquecer_detalhes_tmdb(dict(row))
     if idioma == "en":
         result["titulo"] = result.get("titulo_en") or result["titulo"]
-        result["poster"] = result.get("poster_en") or result.get("poster")
+        result["poster"] = result.get("poster_en")
     try:
         result["fontes"] = json.loads(result.get("fontes") or "{}")
     except (TypeError, ValueError):

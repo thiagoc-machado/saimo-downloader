@@ -82,6 +82,18 @@ def _norm(texto: str) -> str:
     return " ".join(sem_acento.casefold().split())
 
 
+def _env_bool(nome: str, padrao: bool = False) -> bool:
+    valor = os.getenv(nome)
+    if valor is None or not valor.strip():
+        return padrao
+    normalizado = valor.strip().lower()
+    if normalizado in {"true", "1", "yes", "on"}:
+        return True
+    if normalizado in {"false", "0", "no", "off"}:
+        return False
+    raise ValueError(f"{nome} deve ser true ou false")
+
+
 def _tmdb(caminho: str, *, cache_con: sqlite3.Connection | None = None, **params) -> dict:
     params.setdefault("language", "en-US")
     cache_params = {key: value for key, value in params.items() if key != "api_key"}
@@ -92,7 +104,7 @@ def _tmdb(caminho: str, *, cache_con: sqlite3.Connection | None = None, **params
     try:
         cached = owner.execute("SELECT payload,obtido FROM tmdb_en_cache WHERE chave=?",
                                (cache_key,)).fetchone()
-        if cached and int(time.time()) - int(cached["obtido"]) < 86400:
+        if cached:
             payload = json.loads(cached["payload"])
             if close_owner:
                 owner.close()
@@ -270,7 +282,7 @@ def _upsert(con: sqlite3.Connection, tipo: str, dados: dict, destaque: int) -> i
         languages = set((existing["idioma"] or "pt").split(","))
         languages.add(IDIOMA)
         con.execute("""UPDATE items SET titulo_en=?,titulo_en_norm=?,
-                       poster_en=coalesce(?,poster_en),tmdb_id=?,idioma=?,
+                       poster_en=?,tmdb_id=?,idioma=?,
                        atores=?,diretores=?,destaque=? WHERE id=?""",
                     (titulo_en, norm_en, poster_en, tmdb_id,
                      ",".join(sorted(language for language in languages if language)),
@@ -289,7 +301,7 @@ def _upsert(con: sqlite3.Connection, tipo: str, dados: dict, destaque: int) -> i
                          tmdb_id=excluded.tmdb_id,
                          titulo_en=excluded.titulo_en,
                          titulo_en_norm=excluded.titulo_en_norm,
-                         poster_en=coalesce(excluded.poster_en,items.poster_en)""",
+                         poster_en=excluded.poster_en""",
                     (tipo, titulo, norm, ano, letra, generos, sinopse,
                      tmdb_id, json.dumps(atores, ensure_ascii=False),
                      json.dumps(diretores, ensure_ascii=False), destaque, IDIOMA, fontes,
@@ -351,10 +363,14 @@ def main(args=None, cancel_event: threading.Event | None = None) -> dict:
     global CANCEL
     CANCEL = cancel_event or threading.Event()
     args = args or argparse.Namespace()
-    limite_config = getattr(args, "limite", None)
-    if limite_config is None:
-        limite_config = os.getenv("SAIMO_EN_CATALOG_LIMIT", "300")
-    limite = int(limite_config)
+    full_sync = _env_bool("SAIMO_EN_FULL_SYNC")
+    if full_sync:
+        limite = 0
+    else:
+        limite_config = getattr(args, "limite", None)
+        if limite_config is None:
+            limite_config = os.getenv("SAIMO_EN_CATALOG_LIMIT", "300")
+        limite = int(limite_config)
     if limite < 0:
         raise ValueError("SAIMO_EN_CATALOG_LIMIT deve ser zero ou maior")
     temporadas_max = int(getattr(args, "temporadas", 20) or 20)
@@ -371,13 +387,18 @@ def main(args=None, cancel_event: threading.Event | None = None) -> dict:
       ultima_concluida TEXT, erro TEXT, cancelar INTEGER NOT NULL DEFAULT 0);
     INSERT OR IGNORE INTO catalog_sync_status_en(id,status) VALUES(1,'ocioso');
     """)
-    _status(con, status="executando", fase="Preparando", atual="Conectando ao VixSrc",
+    _status(con, status="executando", fase="Preparando",
+            atual="Atualizando catálogo EN sem cache" if full_sync else "Conectando ao VixSrc",
             processados=0, total=0, feed=0, feeds=2, iniciado=datetime.now().isoformat(),
             finalizado=None, erro=None, cancelar=0)
 
     try:
         if not TOKEN and not API_KEY:
             raise RuntimeError("Configure SAIMO_TMDB_TOKEN ou SAIMO_TMDB_API_KEY para completar os metadados do catálogo EN")
+        if full_sync:
+            # Esse cache é exclusivo do catálogo EN; PT e seus dados ficam intactos.
+            con.execute("DELETE FROM tmdb_en_cache")
+            con.commit()
         alvos: list[tuple[str, dict]] = []
         if not so_capas:
             _status(con, atual="Buscando lista de filmes no VixSrc", feed=1)
