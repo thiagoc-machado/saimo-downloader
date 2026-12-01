@@ -46,7 +46,8 @@ def _con() -> sqlite3.Connection:
       pedaco INTEGER DEFAULT 0, poster TEXT, generos TEXT DEFAULT '',
       sinopse TEXT DEFAULT '', fontes TEXT DEFAULT '{}', eps INTEGER DEFAULT 0,
       tmdb_id INTEGER, atores TEXT DEFAULT '', diretores TEXT DEFAULT '', destaque INTEGER DEFAULT 0,
-      idioma TEXT DEFAULT 'pt', UNIQUE(tipo,titulo,ano));
+      idioma TEXT DEFAULT 'pt', titulo_en TEXT, titulo_en_norm TEXT, poster_en TEXT,
+      UNIQUE(tipo,titulo,ano));
     CREATE TABLE IF NOT EXISTS episodes(
       item_id INTEGER NOT NULL,temp INTEGER NOT NULL,ep INTEGER NOT NULL,
       versao TEXT NOT NULL,fontes TEXT NOT NULL DEFAULT '[]',
@@ -55,10 +56,11 @@ def _con() -> sqlite3.Connection:
       chave TEXT PRIMARY KEY,payload TEXT NOT NULL,obtido INTEGER NOT NULL);
     """)
     columns = {row[1] for row in con.execute("PRAGMA table_info(items)")}
-    if "idioma" not in columns:
-        con.execute("ALTER TABLE items ADD COLUMN idioma TEXT DEFAULT 'pt'")
-    if "diretores" not in columns:
-        con.execute("ALTER TABLE items ADD COLUMN diretores TEXT DEFAULT ''")
+    migrations = {"idioma": "TEXT DEFAULT 'pt'", "diretores": "TEXT DEFAULT ''",
+                  "titulo_en": "TEXT", "titulo_en_norm": "TEXT", "poster_en": "TEXT"}
+    for column, definition in migrations.items():
+        if column not in columns:
+            con.execute(f"ALTER TABLE items ADD COLUMN {column} {definition}")
     return con
 
 
@@ -230,12 +232,18 @@ def _capa(con: sqlite3.Connection, item_id: int, caminho: str | None) -> None:
 
 
 def _upsert(con: sqlite3.Connection, tipo: str, dados: dict, destaque: int) -> int | None:
-    titulo = str(dados.get("title") or dados.get("name") or "").strip()
+    titulo = str(dados.get("title") or dados.get("name") or
+                 dados.get("original_title") or dados.get("original_name") or "").strip()
     if not titulo:
         return None
+    titulo_en = titulo
     ano = str(dados.get("release_date") or dados.get("first_air_date") or "")[:4]
     norm = _norm(titulo)
+    norm_en = _norm(titulo_en)
     letra = titulo[0].upper() if titulo[0].upper() in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" else None
+    poster_path = str(dados.get("poster_path") or "").strip()
+    poster_en = (f"https://image.tmdb.org/t/p/w500/{poster_path.lstrip('/')}"
+                 if poster_path else None)
     generos = ", ".join(g.get("name", "") for g in dados.get("genres") or []
                         if isinstance(g, dict) and g.get("name"))
     sinopse = str(dados.get("overview") or "").strip()
@@ -252,19 +260,46 @@ def _upsert(con: sqlite3.Connection, tipo: str, dados: dict, destaque: int) -> i
             if isinstance(person, dict) and person.get("name")))
     fontes_map = {"orig": _fonte("movie" if tipo == "f" else "tv", int(dados["id"]))}
     fontes = json.dumps(fontes_map, ensure_ascii=False)
-    con.execute("""INSERT INTO items(tipo,titulo,titulo_norm,ano,letra,generos,sinopse,
-                     tmdb_id,atores,diretores,destaque,idioma,fontes)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(tipo,titulo,ano) DO UPDATE SET
-                     idioma = CASE WHEN instr(',' || ifnull(items.idioma,'') || ',', ',en,') = 0
-                                   THEN trim(ifnull(items.idioma,'') || ',en', ',')
-                                   ELSE items.idioma END,
-                     tmdb_id = excluded.tmdb_id""",
-                (tipo, titulo, norm, ano, letra, generos, sinopse,
-                 int(dados["id"]), json.dumps(atores, ensure_ascii=False),
-                 json.dumps(diretores, ensure_ascii=False), destaque, IDIOMA, fontes))
-    linha = con.execute("SELECT id,fontes FROM items WHERE tipo=? AND titulo=? AND ano=?",
-                        (tipo, titulo, ano)).fetchone()
+    tmdb_id = int(dados["id"])
+    existing = con.execute("""SELECT id,idioma,fontes FROM items
+                              WHERE tipo=? AND tmdb_id=?
+                              ORDER BY CASE WHEN instr(',' || ifnull(idioma,'') || ',', ',pt,')>0
+                                            THEN 0 ELSE 1 END,id LIMIT 1""",
+                           (tipo, tmdb_id)).fetchone()
+    if existing:
+        languages = set((existing["idioma"] or "pt").split(","))
+        languages.add(IDIOMA)
+        con.execute("""UPDATE items SET titulo_en=?,titulo_en_norm=?,
+                       poster_en=coalesce(?,poster_en),tmdb_id=?,idioma=?,
+                       atores=?,diretores=?,destaque=? WHERE id=?""",
+                    (titulo_en, norm_en, poster_en, tmdb_id,
+                     ",".join(sorted(language for language in languages if language)),
+                     json.dumps(atores, ensure_ascii=False),
+                     json.dumps(diretores, ensure_ascii=False), destaque, existing["id"]))
+        item_id = int(existing["id"])
+    else:
+        con.execute("""INSERT INTO items(tipo,titulo,titulo_norm,ano,letra,generos,sinopse,
+                         tmdb_id,atores,diretores,destaque,idioma,fontes,
+                         titulo_en,titulo_en_norm,poster_en)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(tipo,titulo,ano) DO UPDATE SET
+                         idioma = CASE WHEN instr(',' || ifnull(items.idioma,'') || ',', ',en,') = 0
+                                       THEN trim(ifnull(items.idioma,'') || ',en', ',')
+                                       ELSE items.idioma END,
+                         tmdb_id=excluded.tmdb_id,
+                         titulo_en=excluded.titulo_en,
+                         titulo_en_norm=excluded.titulo_en_norm,
+                         poster_en=coalesce(excluded.poster_en,items.poster_en)""",
+                    (tipo, titulo, norm, ano, letra, generos, sinopse,
+                     tmdb_id, json.dumps(atores, ensure_ascii=False),
+                     json.dumps(diretores, ensure_ascii=False), destaque, IDIOMA, fontes,
+                     titulo_en, norm_en, poster_en))
+        linha = con.execute("SELECT id FROM items WHERE tipo=? AND titulo=? AND ano=?",
+                            (tipo, titulo, ano)).fetchone()
+        item_id = int(linha["id"]) if linha else None
+    if item_id is None:
+        return None
+    linha = con.execute("SELECT id,fontes FROM items WHERE id=?", (item_id,)).fetchone()
     if not linha:
         return None
     con.execute("UPDATE items SET atores=?,diretores=? WHERE id=?",
@@ -281,8 +316,8 @@ def _upsert(con: sqlite3.Connection, tipo: str, dados: dict, destaque: int) -> i
     con.execute("UPDATE items SET fontes=? WHERE id=?",
                 (json.dumps(mapa, ensure_ascii=False), linha["id"]))
     con.commit()
-    _capa(con, int(linha["id"]), dados.get("poster_path"))
-    return int(linha["id"])
+    _capa(con, item_id, poster_path)
+    return item_id
 
 
 def _episodios(con: sqlite3.Connection, item_id: int, tmdb: int, temporadas: int,

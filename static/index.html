@@ -403,7 +403,7 @@
     }
     async function openItem(id) {
       try {
-        selectedItem = await api(`/api/item/${id}`);
+        selectedItem = await api(`/api/item/${id}?idioma=${activeTab === 'en' ? 'en' : 'pt'}`);
         $('#detail-title').textContent = selectedItem.titulo + (selectedItem.ano ? ` (${selectedItem.ano})` : '');
         $('#detail-meta').textContent = [selectedItem.tipo === 's' ? 'Série' : 'Filme', selectedItem.generos ? `Gêneros: ${selectedItem.generos}` : ''].filter(Boolean).join(' · ');
         const poster = $('#detail-poster'); poster.hidden = !selectedItem.poster;

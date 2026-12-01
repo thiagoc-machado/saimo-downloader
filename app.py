@@ -64,7 +64,7 @@ ALPHA_VARIANTS = {
 }
 
 
-def condicao_letra(letter: str) -> tuple[str, list[str]]:
+def condicao_letra(letter: str, column: str = "titulo_norm") -> tuple[str, list[str]]:
     letter = letter.strip().upper()
     if len(letter) != 1 or letter not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
         raise HTTPException(400, "letra deve ser de A a Z")
@@ -74,7 +74,7 @@ def condicao_letra(letter: str) -> tuple[str, list[str]]:
     for char in variants:
         low = char.casefold()
         high = chr(ord(low[-1]) + 1)
-        ranges.append("(titulo_norm>=? AND titulo_norm<?)")
+        ranges.append(f"({column}>=? AND {column}<?)")
         values.extend((low, high))
     return "(" + " OR ".join(ranges) + ")", values
 
@@ -208,6 +208,9 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE items ADD COLUMN atores TEXT DEFAULT ''")
         if "diretores" not in item_columns:
             con.execute("ALTER TABLE items ADD COLUMN diretores TEXT DEFAULT ''")
+        for column in ("titulo_en", "titulo_en_norm", "poster_en"):
+            if column not in item_columns:
+                con.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
         con.execute("""CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -765,8 +768,10 @@ def catalog_letters(req: Request, tipo: str = "", idioma: str = "pt"):
         raise HTTPException(400, "idioma deve ser pt, en ou todos")
     counts = []
     with session() as con:
+        letter_column = ("coalesce(nullif(titulo_en_norm,''),titulo_norm)"
+                         if idioma == "en" else "titulo_norm")
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            condition, values = condicao_letra(letter)
+            condition, values = condicao_letra(letter, letter_column)
             conditions = [condition]
             if idioma != "todos":
                 conditions.append("instr(ifnull(idioma,'pt'),?)>0")
@@ -795,12 +800,18 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
     if idioma != "todos":
         conditions.append("instr(ifnull(idioma,'pt'),?)>0")
         values.append(idioma)
+    title_column = ("coalesce(nullif(titulo_en,''),titulo)"
+                    if idioma == "en" else "titulo")
+    title_norm_column = ("coalesce(nullif(titulo_en_norm,''),titulo_norm)"
+                         if idioma == "en" else "titulo_norm")
+    poster_column = ("coalesce(nullif(poster_en,''),poster)"
+                     if idioma == "en" else "poster")
     if letra.strip():
-        letter_condition, letter_values = condicao_letra(letra)
+        letter_condition, letter_values = condicao_letra(letra, title_norm_column)
         conditions.append(letter_condition)
         values.extend(letter_values)
     if q.strip():
-        condition, term_values = condicao_texto("titulo", q)
+        condition, term_values = condicao_texto(title_column, q)
         conditions.append(condition)
         values.extend(term_values)
     for column, term in (("atores", ator), ("diretores", diretor),
@@ -813,15 +824,17 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
         conditions.append("tipo=?")
         values.append(tipo)
     where = " AND ".join(conditions)
+    title_order = f"{title_column} COLLATE NOCASE"
+    order_by = title_order if letra.strip() else f"destaque DESC, {title_order}"
     with session() as con:
         rows = [dict(row) for row in con.execute(
-            f"SELECT id,tipo,titulo,ano,poster,generos,eps,destaque,"
+            f"SELECT id,tipo,{title_column} AS titulo,ano,{poster_column} AS poster,generos,eps,destaque,"
             "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status='concluido') AS baixados,"
             "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN "
             "('resolvendo','baixando','pausando','cancelando')) AS downloads_ativos,"
             "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN ('fila','pausado')) AS downloads_fila "
             f"FROM items WHERE {where} "
-            f"ORDER BY {'titulo COLLATE NOCASE' if letra.strip() else 'destaque DESC, titulo COLLATE NOCASE'} LIMIT ? OFFSET ?",
+            f"ORDER BY {order_by} LIMIT ? OFFSET ?",
             values + [limite, pagina * limite])]
         total = con.execute(f"SELECT COUNT(*) FROM items WHERE {where}", values).fetchone()[0]
         if idioma == "todos":
@@ -1070,8 +1083,10 @@ def enriquecer_detalhes_tmdb(result: dict) -> dict:
 
 
 @app.get("/api/item/{item_id}")
-def item(req: Request, item_id: int):
+def item(req: Request, item_id: int, idioma: str = "pt"):
     checar(req)
+    if idioma not in ("pt", "en"):
+        raise HTTPException(400, "idioma deve ser pt ou en")
     with session() as con:
         row = con.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
         if not row:
@@ -1083,6 +1098,9 @@ def item(req: Request, item_id: int):
             "SELECT temp,ep,versao FROM catalog_sync_changes "
             "WHERE tipo='episodio_adicionado' AND item_id=?", (item_id,))}
     result = enriquecer_detalhes_tmdb(dict(row))
+    if idioma == "en":
+        result["titulo"] = result.get("titulo_en") or result["titulo"]
+        result["poster"] = result.get("poster_en") or result.get("poster")
     try:
         result["fontes"] = json.loads(result.get("fontes") or "{}")
     except (TypeError, ValueError):
