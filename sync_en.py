@@ -143,7 +143,8 @@ def _vixsrc_registros(payload: object) -> list:
 
 
 def _vixsrc_lista(tipo: str) -> list:
-    resposta = requests.get(f"{VIXSRC}/api/list/{tipo}", params={"lang": IDIOMA},
+    # O endpoint de catálogo rejeita `lang=en`; idioma é filtrado pelos metadados TMDb.
+    resposta = requests.get(f"{VIXSRC}/api/list/{tipo}",
                            headers={"accept": "application/json", "user-agent": UA},
                            timeout=(5, 30))
     resposta.raise_for_status()
@@ -155,6 +156,27 @@ def _vixsrc_lista(tipo: str) -> list:
     if not registros and payload not in ([], {}, None):
         raise RuntimeError(f"Formato inesperado na lista {tipo} da API do VixSrc")
     return registros
+
+
+def _registro_tem_id(registro: object) -> bool:
+    """Descarta linhas sem um ID utilizável antes de tentar enriquecê-las."""
+    if isinstance(registro, (str, int)):
+        valor = str(registro).strip()
+        return bool(re.fullmatch(r"tt\d+", valor, re.IGNORECASE) or
+                    (re.fullmatch(r"\d+", valor) and int(valor) > 0))
+    if not isinstance(registro, dict):
+        return False
+    for chave in ("tmdb_id", "tmdbId", "tmdb", "id_tmdb", "tmdbid",
+                  "imdb_id", "imdbId", "imdb", "imdbID", "id"):
+        valor = registro.get(chave)
+        if valor is None:
+            continue
+        texto = str(valor).strip()
+        if re.fullmatch(r"tt\d+", texto, re.IGNORECASE):
+            return True
+        if re.fullmatch(r"\d+", texto) and int(texto) > 0:
+            return True
+    return False
 
 
 def _id_tmdb(con: sqlite3.Connection, registro: object, tipo: str) -> int | None:
@@ -177,7 +199,9 @@ def _id_tmdb(con: sqlite3.Connection, registro: object, tipo: str) -> int | None
     for candidato in candidatos:
         valor = str(candidato).strip()
         if re.fullmatch(r"\d+", valor):
-            return int(valor)
+            if int(valor) > 0:
+                return int(valor)
+            continue
         if re.fullmatch(r"tt\d+", valor, re.IGNORECASE):
             imdb = valor
             break
@@ -322,9 +346,11 @@ def main(args=None, cancel_event: threading.Event | None = None) -> dict:
         alvos: list[tuple[str, dict]] = []
         if not so_capas:
             _status(con, atual="Buscando lista de filmes no VixSrc", feed=1)
-            filmes = _vixsrc_lista("movie")
+            filmes = [registro for registro in _vixsrc_lista("movie")
+                      if _registro_tem_id(registro)]
             _status(con, atual="Buscando lista de séries no VixSrc", feed=2)
-            series = _vixsrc_lista("tv")
+            series = [registro for registro in _vixsrc_lista("tv")
+                      if _registro_tem_id(registro)]
             if not filmes and not series:
                 raise RuntimeError("A API do VixSrc retornou as listas de filmes e séries vazias")
             alvos += [("f", d) for d in filmes]
@@ -349,6 +375,8 @@ def main(args=None, cancel_event: threading.Event | None = None) -> dict:
                 detalhe = _tmdb(f"{'movie' if tipo == 'f' else 'tv'}/{tmdb_id}",
                                 cache_con=con, append_to_response="credits")
             except (requests.RequestException, KeyError, ValueError, TypeError):
+                continue
+            if detalhe.get("original_language") != IDIOMA:
                 continue
             destaque = 1 if float((registro.get("popularity") or 0)
                                   if isinstance(registro, dict) else 0) > 80 else 0
