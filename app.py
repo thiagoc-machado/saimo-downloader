@@ -215,7 +215,7 @@ def preparar_armazenamento() -> None:
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
             concluido_em TEXT, erro_em TEXT, task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
-            item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT)""")
+            item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT, iniciado_em TEXT, resolvendo_desde TEXT)""")
         columns = {row[1] for row in con.execute("PRAGMA table_info(jobs)")}
         if "task_json" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN task_json TEXT")
@@ -236,6 +236,10 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE jobs ADD COLUMN erro_em TEXT")
         if "diagnostico" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN diagnostico TEXT")
+        if "iniciado_em" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN iniciado_em TEXT")
+        if "resolvendo_desde" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN resolvendo_desde TEXT")
         for row in con.execute(
                 "SELECT id,criado,diagnostico FROM jobs WHERE status='erro' AND erro_em IS NULL").fetchall():
             error_at = row["criado"]
@@ -601,7 +605,8 @@ def worker() -> None:
         try:
             with controle_lock:
                 controles[job_id] = control
-                claimed = con.execute("UPDATE jobs SET status='resolvendo' WHERE id=? AND status='fila'",
+                claimed = con.execute("UPDATE jobs SET status='resolvendo',resolvendo_desde=CURRENT_TIMESTAMP,"
+                                      "iniciado_em=COALESCE(iniciado_em,CURRENT_TIMESTAMP) WHERE id=? AND status='fila'",
                                       (job_id,)).rowcount
                 con.commit()
             if not claimed:
@@ -630,7 +635,8 @@ def worker() -> None:
                 diagnostic = _salvar_diagnostico_job(
                     con, job_id, title, task_data, phase, error_message,
                     attempts=[{"fase": phase, "erro": error_message}])
-                con.execute("UPDATE jobs SET status='erro',aviso=NULL,erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
+                con.execute("UPDATE jobs SET status='erro',aviso=NULL,erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
+                            "resolvendo_desde=NULL WHERE id=?",
                             (error_message, diagnostic, job_id))
                 con.commit()
                 continue
@@ -646,7 +652,8 @@ def worker() -> None:
                     final_update = total > 0 and done >= total
                     if not final_update and done - last_progress["units"] < (1 << 20) and now - last_progress["time"] < 0.5:
                         return
-                    con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=? WHERE id=?",
+                    con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
+                                "resolvendo_desde=NULL WHERE id=?",
                                 (percent, done if bytes_done is None else bytes_done,
                                  total if bytes_total is None else bytes_total, job_id))
                     con.commit()
@@ -707,35 +714,37 @@ def worker() -> None:
                 if result:
                     phase = "finalizando arquivo"
                     relative = os.path.relpath(result, core.DESTINO)
-                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,concluido_em=CURRENT_TIMESTAMP,erro_em=NULL WHERE id=?",
+                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,"
+                                "concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,resolvendo_desde=NULL WHERE id=?",
                                 (relative, aviso, job_id))
                 else:
                     error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
                     diagnostic = _salvar_diagnostico_job(
                         con, job_id, title, task_data, phase, error_message,
                     attempts=attempts or _tentativas_do_erro(error_message, phase))
-                    con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
+                    con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
+                                "resolvendo_desde=NULL WHERE id=?",
                                 (_sanitizar_diagnostico_texto(error_message, 1000), diagnostic, job_id))
                 con.commit()
         except core.DownloadPaused:
             row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row and row["status"] == "cancelando":
                 limpar_dados_job(output_base)
-                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL WHERE id=?",
+                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
                             (job_id,))
             else:
-                con.execute("UPDATE jobs SET status='pausado',erro=NULL WHERE id=?", (job_id,))
+                con.execute("UPDATE jobs SET status='pausado',erro=NULL,resolvendo_desde=NULL WHERE id=?", (job_id,))
             con.commit()
         except core.DownloadCancelled:
             limpar_dados_job(output_base)
-            con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL WHERE id=?",
+            con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
                         (job_id,))
             con.commit()
         except Exception as exc:
             row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row and row["status"] == "cancelando":
                 limpar_dados_job(output_base)
-                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL WHERE id=?",
+                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
                             (job_id,))
             else:
                 error_message = _sanitizar_diagnostico_texto(str(exc)[:1000] or type(exc).__name__, 1000)
@@ -743,7 +752,8 @@ def worker() -> None:
                     con, job_id, title, task_data, phase, error_message,
                     attempts=attempts or _tentativas_do_erro(error_message, phase),
                     exception_type=type(exc).__name__, traceback_text=traceback.format_exc())
-                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP WHERE id=?",
+                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
+                            "resolvendo_desde=NULL WHERE id=?",
                             (error_message[:200], diagnostic, job_id))
             con.commit()
         finally:
@@ -1767,6 +1777,16 @@ def _contagens_jobs() -> dict[str, int]:
 @app.get("/api/arquivos")
 def files(req: Request):
     checar(req)
+    starts_by_file = {}
+    with session() as con:
+        completed_jobs = con.execute(
+            "SELECT arquivo,iniciado_em,criado FROM jobs "
+            "WHERE hidden=0 AND status='concluido' AND arquivo IS NOT NULL AND arquivo!='' "
+            "ORDER BY COALESCE(concluido_em,criado) DESC,id DESC").fetchall()
+    for job in completed_jobs:
+        starts_by_file.setdefault(os.path.normpath(job["arquivo"]), {
+            "inicio": job["iniciado_em"] or job["criado"],
+            "aproximado": not bool(job["iniciado_em"])})
     result = []
     for root, _, names in os.walk(core.DESTINO):
         for name in names:
@@ -1777,8 +1797,11 @@ def files(req: Request):
                 except OSError:
                     continue
                 relative = os.path.relpath(path, core.DESTINO)
+                start_info = starts_by_file.get(os.path.normpath(relative), {})
                 result.append({"nome": relative, "tamanho": stats.st_size,
                                "modificado": stats.st_mtime,
+                               "inicio": start_info.get("inicio"),
+                               "inicio_aproximado": start_info.get("aproximado", False),
                                "url": ticket_media(relative)})
     return {"arquivos": sorted(result,
                                key=lambda entry: (-entry["modificado"], entry["nome"].casefold()))}
