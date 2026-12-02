@@ -163,8 +163,8 @@
     let token = localStorage.getItem('saimo-token') || '';
     let thumbnailsBlurred = localStorage.getItem('saimo-blur-thumbnails') === 'true';
     const revealedPosters = new Set();
-    let page = 0, total = 0, loading = false, queryGeneration = 0, selectedItem = null, searchTimer;
-    let selectedLetter = '', pendingLetterScroll = false, alphabetCounts = {}, enKind = '';
+    let page = 0, total = null, loading = false, queryGeneration = 0, selectedItem = null, searchTimer;
+    let selectedLetter = '', pendingLetterScroll = false, alphabetCounts = {}, alphabetDirty = true, enKind = '';
     const catalogFilters = {actor:'', director:'', genre:'', year:'', overview:''};
     let noveltyPage = 0, noveltyTotalAdded = 0, noveltyTotalRemoved = 0, noveltyLoading = false;
     let syncStartedAt = 0, activeTab = 'catalog', lastSyncStatus = null;
@@ -210,7 +210,7 @@
       Object.assign(catalogFilters,{actor:'',director:'',genre:'',year:'',overview:''});
       clearTimeout(searchTimer); writeCatalogFilterDialog(); $('#search').value=''; $('#kind').value=''; enKind='';
       updateEnKindFilter(); selectedLetter=''; pendingLetterScroll=false; updateAlphabetSelection();
-      updateCatalogFilterControls(); resetCatalog(); loadAlphabetIndex();
+      updateCatalogFilterControls(); alphabetDirty=true; resetCatalog();
       $('#catalog-filter-dialog').close();
     }
     function applyCatalogFilters() {
@@ -256,11 +256,13 @@
       if(revealedPosters.has(key))revealedPosters.delete(key);else revealedPosters.add(key);
       refreshCatalogPosterBlur();
     }
-    function resetCatalog() { queryGeneration += 1; page = 0; total = 0; $('#grid').replaceChildren(); $('#catalog-count').textContent='Carregando…'; $('#empty').hidden = true; $('#more').hidden = true; loadPage(); }
+    function resetCatalog() { queryGeneration += 1; page = 0; total = null; $('#grid').replaceChildren(); $('#catalog-count').textContent='Carregando catálogo…'; $('#empty').hidden = true; $('#more').hidden = true; loadPage(); }
     async function loadAlphabetIndex() {
       try {
+        const tab=activeTab,kind=catalogKind();
         const idioma = activeTab === 'en' ? 'en' : 'pt';
-        const data = await api(`/api/catalog/letters?tipo=${encodeURIComponent(catalogKind())}&idioma=${idioma}`);
+        const data = await api(`/api/catalog/letters?tipo=${encodeURIComponent(kind)}&idioma=${idioma}`);
+        if(tab!==activeTab||kind!==catalogKind())return;
         alphabetCounts = Object.fromEntries(data.letras.map(entry => [entry.letra, entry.total]));
         const rail = $('#alphabet-rail'); rail.replaceChildren();
         for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
@@ -279,6 +281,7 @@
           rail.append(button);
         }
         rail.hidden = (activeTab !== 'catalog' && activeTab !== 'en') || !Object.values(alphabetCounts).some(Boolean);
+        alphabetDirty=false;
       } catch (error) { console.warn('Não foi possível carregar o índice alfabético:', error); }
     }
     function updateAlphabetSelection() {
@@ -304,28 +307,57 @@
       } catch(error){showToast(`Não foi possível carregar novidades: ${error.message}`);}
       finally{noveltyLoading=false;}
     }
+    function catalogParams(pageNumber, incluirContagem=false, somenteContagem=false) {
+      const params = new URLSearchParams({q: $('#search').value.trim(), tipo: catalogKind(), pagina: String(pageNumber), limite: '60', idioma: activeTab === 'en' ? 'en' : 'pt'});
+      for(const [key,value] of Object.entries({ator:catalogFilters.actor,diretor:catalogFilters.director,
+        genero:catalogFilters.genre,ano:catalogFilters.year,sinopse:catalogFilters.overview})) if(value)params.set(key,value);
+      if (selectedLetter) params.set('letra', selectedLetter);
+      params.set('incluir_contagem',String(incluirContagem));
+      if(somenteContagem)params.set('somente_contagem','true');
+      return params;
+    }
+    function renderCatalogCount() {
+      const loaded=$('#grid').childElementCount;
+      if(total===null){$('#catalog-count').textContent=loaded?`${loaded.toLocaleString('pt-BR')} títulos carregados · contando total…`:'Carregando catálogo…';return;}
+      $('#catalog-count').textContent=total?`${selectedLetter?`${selectedLetter} · `:''}${total.toLocaleString('pt-BR')} títulos`:'Nenhum título encontrado';
+    }
+    async function loadCatalogCount(generation) {
+      try {
+        const params=catalogParams(0,true,true);
+        const result=await api(`/api/items?${params}`);
+        if(generation!==queryGeneration)return;
+        total=Number(result.total)||0;
+        renderCatalogCount();
+        const hasMore=$('#grid').childElementCount<total;
+        $('#more').hidden=!hasMore;
+        if(total===0&&$('#grid').childElementCount===0){
+          message($('#empty'),result.catalogo_sincronizado
+            ?'Nenhum resultado. Tente outro título ou filtro.'
+            :activeTab==='en'?'Catálogo EN ainda não sincronizado. Use “Atualizar catálogo EN” para carregar títulos.'
+              :'Catálogo ainda não sincronizado. Execute: python sync_catalog.py --imagens (ou docker compose exec saimo python sync_catalog.py --imagens).');
+        }
+      } catch(error) { if(generation===queryGeneration)console.warn('Não foi possível contar os títulos do catálogo:',error); }
+      finally { if(generation===queryGeneration&&alphabetDirty)loadAlphabetIndex(); }
+    }
     async function loadPage() {
-      if (loading || (page > 0 && $('#grid').childElementCount >= total)) return;
+      if (loading || (page > 0 && total !== null && $('#grid').childElementCount >= total)) return;
       loading = true; const generation = queryGeneration; $('#more').disabled = true; $('#more').textContent = 'Carregando…';
       try {
-        const params = new URLSearchParams({q: $('#search').value.trim(), tipo: catalogKind(), pagina: String(page), limite: '60', idioma: activeTab === 'en' ? 'en' : 'pt'});
-        for(const [key,value] of Object.entries({ator:catalogFilters.actor,diretor:catalogFilters.director,
-          genero:catalogFilters.genre,ano:catalogFilters.year,sinopse:catalogFilters.overview})) if(value)params.set(key,value);
-        if (selectedLetter) params.set('letra', selectedLetter);
+        const requestedPage=page;
+        const params = catalogParams(requestedPage,false,false);
         const result = await api(`/api/items?${params}`);
         if (generation !== queryGeneration) return;
-        total = result.total;
         for (const entry of result.items) renderCard(entry);
-        $('#catalog-count').textContent = total ? `${selectedLetter ? `${selectedLetter} · ` : ''}${total.toLocaleString('pt-BR')} títulos` : 'Nenhum título encontrado';
+        renderCatalogCount();
         $('#empty').hidden = result.items.length > 0 || page > 0;
         if (!result.items.length && page === 0) {
-          message($('#empty'), result.catalogo_sincronizado
-            ? 'Nenhum resultado. Tente outro título ou filtro.'
-            : activeTab === 'en' ? 'Catálogo EN ainda não sincronizado. Use “Atualizar catálogo EN” para carregar títulos.'
-              : 'Catálogo ainda não sincronizado. Execute: python sync_catalog.py --imagens (ou docker compose exec saimo python sync_catalog.py --imagens).');
+          message($('#empty'),'Verificando catálogo…');
+        }
+        if(requestedPage===0){
+          void loadCatalogCount(generation);
         }
         page += 1;
-        const hasMore = $('#grid').childElementCount < total;
+        const hasMore = result.items.length === 60 || (total !== null && $('#grid').childElementCount < total);
         $('#more').hidden = !hasMore; $('#more').disabled = false; $('#more').textContent = 'Carregar mais';
         if (pendingLetterScroll && page === 1) { pendingLetterScroll = false; $('#grid').scrollIntoView({behavior:'smooth',block:'start'}); }
       } catch (error) { if (generation === queryGeneration) { const box=$('#empty');box.replaceChildren();const text=document.createElement('span');text.textContent=error.message;const retry=document.createElement('button');retry.type='button';retry.className='more';retry.textContent='Tentar novamente';retry.addEventListener('click',resetCatalog);box.append(text,retry);box.hidden=false; } }
@@ -558,7 +590,7 @@
         $('#en-sync-button').textContent = busy ? 'Sincronizando EN…' : state.status === 'erro' ? 'Tentar sincronizar EN novamente' : 'Atualizar catálogo EN';
         $('#en-sync-cancel').hidden = !busy;
         if (previousEnSyncStatus === 'executando' && state.status === 'concluido' && activeTab === 'en') {
-          resetCatalog(); loadAlphabetIndex();
+          alphabetDirty=true; resetCatalog();
         }
         previousEnSyncStatus = state.status;
       } catch (error) {
@@ -593,8 +625,8 @@
       updateCatalogFilterControls();
       if(name==='downloads')refreshDownloads();
       else if(name==='novelties')loadNovelties(true);
-      else if(catalogChanged || enteringCatalog) { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();resetCatalog();loadAlphabetIndex(); }
-      if(name==='en') { refreshEnSyncStatus(); loadAlphabetIndex(); }
+      else if(catalogChanged || enteringCatalog) { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();alphabetDirty=true;resetCatalog(); }
+      if(name==='en') refreshEnSyncStatus();
       else $('#en-sync-state').hidden=true;
     }
     function updateSyncControls(state) {
@@ -620,7 +652,7 @@
       const justFinished=lastSyncStatus==='executando'&&['concluido','incompleto','interrompido','erro'].includes(state.status);
       if(justFinished){
         if(activeTab==='novelties')loadNovelties(true);
-        if(state.status==='concluido'||state.status==='incompleto'){resetCatalog();loadAlphabetIndex();}
+        if(state.status==='concluido'||state.status==='incompleto'){alphabetDirty=true;resetCatalog();}
         syncStartedAt=0;
       }
       lastSyncStatus=state.status;
@@ -1061,11 +1093,11 @@
     $('#movie-next').addEventListener('click',()=>{filePages.movies++;renderFilePage('movies');});
     $('#series-prev').addEventListener('click',()=>{filePages.series=Math.max(0,filePages.series-1);renderFilePage('series');});
     $('#series-next').addEventListener('click',()=>{filePages.series++;renderFilePage('series');});
-    $('#kind').addEventListener('change', () => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();updateCatalogFilterControls();resetCatalog();loadAlphabetIndex(); }); $('#more').addEventListener('click', loadPage);
+    $('#kind').addEventListener('change', () => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();updateCatalogFilterControls();alphabetDirty=true;resetCatalog(); }); $('#more').addEventListener('click', loadPage);
     document.querySelectorAll('[data-en-kind]').forEach(button => button.addEventListener('click', () => {
       if (enKind === button.dataset.enKind) return;
       enKind = button.dataset.enKind; updateEnKindFilter(); selectedLetter=''; pendingLetterScroll=false;
-      updateAlphabetSelection(); updateCatalogFilterControls(); resetCatalog(); loadAlphabetIndex();
+      updateAlphabetSelection(); updateCatalogFilterControls(); alphabetDirty=true; resetCatalog();
     }));
     $('#search').addEventListener('input', () => { updateCatalogFilterControls(); clearTimeout(searchTimer); searchTimer=setTimeout(() => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();updateCatalogFilterControls();resetCatalog(); },300); });
     $('#catalog-filter-open').addEventListener('click',openCatalogFilters);
@@ -1082,7 +1114,7 @@
     $('#en-download-cancel').addEventListener('click',returnToDetails);
     $('#en-lower-quality').addEventListener('click',()=>{const q=Number($('#en-quality').value);$('#en-quality').value=String(q===1080?720:q===720?480:1080);});
     window.addEventListener('scroll', () => { if (!$('#catalog-section').hidden && window.innerHeight + window.scrollY >= document.body.offsetHeight - 650) loadPage(); });
-    loadPage();loadAlphabetIndex();refreshCatalogSyncStatus();setInterval(refreshCatalogSyncStatus,2000);setInterval(()=>{if(activeTab==='en')refreshEnSyncStatus();},2000);setInterval(() => { if (!$('#downloads-section').hidden) refreshDownloads(); }, 2500); setInterval(() => refreshCardBadges(), 5000);
+    loadPage();refreshCatalogSyncStatus();setInterval(refreshCatalogSyncStatus,2000);setInterval(()=>{if(activeTab==='en')refreshEnSyncStatus();},2000);setInterval(() => { if (!$('#downloads-section').hidden) refreshDownloads(); }, 2500); setInterval(() => refreshCardBadges(), 5000);
   </script>
 </body>
 </html>

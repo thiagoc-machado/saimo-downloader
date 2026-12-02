@@ -213,6 +213,10 @@ def preparar_armazenamento() -> None:
         for column in ("titulo_en", "titulo_en_norm", "poster_en"):
             if column not in item_columns:
                 con.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_items_catalog_pt "
+                    "ON items(destaque DESC,titulo COLLATE NOCASE)")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_items_catalog_en "
+                    "ON items(destaque DESC,(coalesce(nullif(titulo_en,''),titulo)) COLLATE NOCASE)")
         con.execute("""CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -825,23 +829,27 @@ def catalog_letters(req: Request, tipo: str = "", idioma: str = "pt"):
         raise HTTPException(400, "tipo deve ser f ou s")
     if idioma not in ("pt", "en", "todos"):
         raise HTTPException(400, "idioma deve ser pt, en ou todos")
-    counts = []
+    letter_column = ("coalesce(nullif(titulo_en_norm,''),titulo_norm)"
+                     if idioma == "en" else "titulo_norm")
+    conditions, values = [], []
+    if idioma != "todos":
+        conditions.append("instr(ifnull(idioma,'pt'),?)>0")
+        values.append(idioma)
+    if tipo:
+        conditions.append("tipo=?")
+        values.append(tipo)
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    counts_by_initial = {}
     with session() as con:
-        letter_column = ("coalesce(nullif(titulo_en_norm,''),titulo_norm)"
-                         if idioma == "en" else "titulo_norm")
-        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            condition, values = condicao_letra(letter, letter_column)
-            conditions = [condition]
-            if idioma != "todos":
-                conditions.append("instr(ifnull(idioma,'pt'),?)>0")
-                values.append(idioma)
-            if tipo:
-                conditions.append("tipo=?")
-                values.append(tipo)
-            total = con.execute(
-                f"SELECT COUNT(*) FROM items WHERE {' AND '.join(conditions)}", values
-            ).fetchone()[0]
-            counts.append({"letra": letter, "total": total})
+        rows = con.execute(
+            f"SELECT substr({letter_column},1,1) AS inicial,COUNT(*) AS total "
+            f"FROM items {where} GROUP BY substr({letter_column},1,1)", values)
+        for row in rows:
+            initial = normalizar_busca(row["inicial"]).upper()[:1]
+            if initial and initial in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                counts_by_initial[initial] = counts_by_initial.get(initial, 0) + row["total"]
+    counts = [{"letra": letter, "total": counts_by_initial.get(letter, 0)}
+              for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
     return {"letras": counts}
 
 
@@ -849,7 +857,8 @@ def catalog_letters(req: Request, tipo: str = "", idioma: str = "pt"):
 def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
           limite: int = 60, letra: str = "", idioma: str = "pt",
           ator: str = "", diretor: str = "", genero: str = "",
-          ano: str = "", sinopse: str = ""):
+          ano: str = "", sinopse: str = "", incluir_contagem: bool = True,
+          somente_contagem: bool = False):
     checar(req)
     if idioma not in ("pt", "en", "todos"):
         raise HTTPException(400, "idioma deve ser pt, en ou todos")
@@ -885,24 +894,31 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
     title_order = f"{title_column} COLLATE NOCASE"
     order_by = title_order if letra.strip() else f"destaque DESC, {title_order}"
     with session() as con:
-        rows = [dict(row) for row in con.execute(
-            f"SELECT id,tipo,{title_column} AS titulo,ano,{poster_column} AS poster,generos,eps,destaque,"
-            "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status='concluido') AS baixados,"
-            "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN "
-            "('resolvendo','baixando','pausando','cancelando')) AS downloads_ativos,"
-            "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN ('fila','pausado')) AS downloads_fila "
-            f"FROM items WHERE {where} "
-            f"ORDER BY {order_by} LIMIT ? OFFSET ?",
-            values + [limite, pagina * limite])]
-        total = con.execute(f"SELECT COUNT(*) FROM items WHERE {where}", values).fetchone()[0]
-        if idioma == "todos":
-            catalog_count = con.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-        else:
-            catalog_count = con.execute("SELECT COUNT(*) FROM items "
-                                        "WHERE instr(ifnull(idioma,'pt'),?)>0",
-                                        (idioma,)).fetchone()[0]
+        rows = []
+        if not somente_contagem:
+            rows = [dict(row) for row in con.execute(
+                f"SELECT id,tipo,{title_column} AS titulo,ano,{poster_column} AS poster,generos,eps,destaque,"
+                "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status='concluido') AS baixados,"
+                "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN "
+                "('resolvendo','baixando','pausando','cancelando')) AS downloads_ativos,"
+                "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN ('fila','pausado')) AS downloads_fila "
+                f"FROM items WHERE {where} "
+                f"ORDER BY {order_by} LIMIT ? OFFSET ?",
+                values + [limite, pagina * limite])]
+        total = (con.execute(f"SELECT COUNT(*) FROM items WHERE {where}", values).fetchone()[0]
+                 if incluir_contagem or somente_contagem else None)
+        catalog_synced = None
+        if incluir_contagem or somente_contagem:
+            catalog_where = "1=1"
+            catalog_values = []
+            if idioma != "todos":
+                catalog_where = "instr(ifnull(idioma,'pt'),?)>0"
+                catalog_values.append(idioma)
+            catalog_synced = bool(con.execute(
+                f"SELECT EXISTS(SELECT 1 FROM items WHERE {catalog_where} LIMIT 1)",
+                catalog_values).fetchone()[0])
     return {"items": rows, "total": total, "pagina": pagina,
-            "catalogo_sincronizado": catalog_count > 0}
+            "catalogo_sincronizado": catalog_synced}
 
 
 @app.get("/api/items/status")
