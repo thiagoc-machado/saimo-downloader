@@ -639,8 +639,7 @@ def worker() -> None:
                     sources, control, int(task_data.get("provider_offset") or 0))
             else:
                 resolved = core.resolver_fontes(sources, control)
-            control.finish_resolving()
-            con.execute("UPDATE jobs SET resolver_timeouts=0 WHERE id=?", (job_id,))
+            control.checkpoint()
             task_data["_diagnostic_resolved_candidates"] = resolved
             if not resolved:
                 error_message = "sem fonte disponível"
@@ -653,27 +652,40 @@ def worker() -> None:
                 con.commit()
                 continue
 
-            with controle_lock:
-                control.checkpoint()
-                con.execute("UPDATE jobs SET status='baixando',resolvendo_desde=NULL,aviso=NULL WHERE id=?",
-                            (job_id,))
-                con.commit()
-
             last_progress = {"time": 0.0, "units": -1.0}
+            download_started = {"value": False}
 
             def progress(done: int, total: int, bytes_done: int | None = None,
                          bytes_total: int | None = None) -> None:
-                control.checkpoint()
+                started_now = False
+                if not download_started["value"]:
+                    has_progress = done > 0 or (bytes_done is not None and bytes_done > 0)
+                    if not has_progress:
+                        control.checkpoint()
+                        return
+                    control.confirm_download_started()
+                    download_started["value"] = True
+                    started_now = True
+                else:
+                    control.checkpoint()
                 percent = min(99.9, done / total * 100) if total else 0
                 with progress_lock:
                     now = time.monotonic()
                     final_update = total > 0 and done >= total
-                    if not final_update and done - last_progress["units"] < (1 << 20) and now - last_progress["time"] < 0.5:
+                    if (not started_now and not final_update and
+                            done - last_progress["units"] < (1 << 20) and
+                            now - last_progress["time"] < 0.5):
                         return
-                    con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
-                                "resolvendo_desde=NULL WHERE id=?",
-                                (percent, done if bytes_done is None else bytes_done,
-                                 total if bytes_total is None else bytes_total, job_id))
+                    if started_now:
+                        con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
+                                    "resolvendo_desde=NULL,aviso=NULL,resolver_timeouts=0 WHERE id=?",
+                                    (percent, done if bytes_done is None else bytes_done,
+                                     total if bytes_total is None else bytes_total, job_id))
+                    else:
+                        con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
+                                    "resolvendo_desde=NULL WHERE id=?",
+                                    (percent, done if bytes_done is None else bytes_done,
+                                     total if bytes_total is None else bytes_total, job_id))
                     con.commit()
                     last_progress["time"] = now
                     last_progress["units"] = done
@@ -702,9 +714,11 @@ def worker() -> None:
                         attempts.append({"tentativa": candidate_index, "fonte": provider,
                                          "fase": "download", "resultado": "falhou",
                                          "erro": failure})
-                    except (core.DownloadPaused, core.DownloadCancelled):
+                    except (core.DownloadPaused, core.DownloadCancelled, core.DownloadResolveTimeout):
                         raise
                     except Exception as exc:
+                        if not download_started["value"]:
+                            control.checkpoint()
                         failure = _sanitizar_diagnostico_texto(exc, 1000)
                         source_errors.append(f"{provider}: {failure[:100]}")
                         attempts.append({"tentativa": candidate_index, "fonte": provider,
@@ -728,12 +742,15 @@ def worker() -> None:
                 except Exception:
                     aviso = "Vídeo baixado sem legenda PT-BR: não foi possível consultar a busca."
             with controle_lock:
-                control.checkpoint()
+                if result:
+                    control.finish_download()
+                else:
+                    control.checkpoint()
                 if result:
                     phase = "finalizando arquivo"
                     relative = os.path.relpath(result, core.DESTINO)
                     con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,"
-                                "concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,resolvendo_desde=NULL WHERE id=?",
+                                "concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,resolvendo_desde=NULL,resolver_timeouts=0 WHERE id=?",
                                 (relative, aviso, job_id))
                 else:
                     error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
@@ -758,7 +775,7 @@ def worker() -> None:
                 elif row and row["status"] == "resolvendo":
                     timeout_count = int(row["resolver_timeouts"] or 0) + 1
                     if timeout_count <= MAX_RESOLVER_TIMEOUT_RETRIES:
-                        notice = (f"A resolução passou de 10 minutos; tentativa automática "
+                        notice = (f"A resolução ou o início do download passou de 10 minutos; tentativa automática "
                                   f"{timeout_count}/{MAX_RESOLVER_TIMEOUT_RETRIES} movida para o fim da fila.")
                         con.execute("UPDATE jobs SET status='fila',resolver_timeouts=?,erro=NULL,diagnostico=NULL,"
                                     "erro_em=NULL,aviso=?,resolvendo_desde=NULL WHERE id=?",
@@ -767,7 +784,7 @@ def worker() -> None:
                         retry_output = task_data.get("output_base", output_base)
                         requeue_task = (job_id, title, retry_sources, retry_output)
                     else:
-                        error_message = ("A resolução de fontes excedeu 10 minutos após "
+                        error_message = ("A resolução ou o início do download excedeu 10 minutos após "
                                          f"{MAX_RESOLVER_TIMEOUT_RETRIES} reencaminhamentos automáticos.")
                         diagnostic = _salvar_diagnostico_job(
                             con, job_id, title, task_data, phase, error_message,

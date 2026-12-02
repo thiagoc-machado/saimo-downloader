@@ -70,16 +70,25 @@ class DownloadControl:
         with self._lock:
             self._resolve_deadline = time.monotonic() + max(0, timeout_seconds)
 
-    def finish_resolving(self) -> None:
+    def confirm_download_started(self) -> None:
+        """Stop the startup timeout once the first real download progress arrives."""
         with self._lock:
-            deadline = self._resolve_deadline
-            self._resolve_deadline = None
             if self._cancelled:
                 raise DownloadCancelled()
             if self._paused:
                 raise DownloadPaused()
-            if deadline is not None and time.monotonic() >= deadline:
+            if self._resolve_deadline is not None and time.monotonic() >= self._resolve_deadline:
                 raise DownloadResolveTimeout()
+            self._resolve_deadline = None
+
+    def finish_download(self) -> None:
+        """Clear the startup timeout when a downloader returns a completed file."""
+        with self._lock:
+            if self._cancelled:
+                raise DownloadCancelled()
+            if self._paused:
+                raise DownloadPaused()
+            self._resolve_deadline = None
 
     def checkpoint(self) -> None:
         with self._lock:
@@ -281,7 +290,7 @@ def baixar_mp4(url: str, destino: str, cb=None, referer: str | None = None,
                     if cb:
                         cb(done, total)
         os.replace(temporary, destino)
-    except (DownloadPaused, DownloadCancelled):
+    except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
         raise
     except Exception:
         if os.path.exists(temporary):
@@ -329,7 +338,8 @@ def baixar_hls(master_url: str, destino: str, cb=None, referer: str | None = Non
         if control:
             control.checkpoint()
         path = os.path.join(folder, f"{index:06d}.ts")
-        if not (os.path.exists(path) and os.path.getsize(path)):
+        downloaded_existing = os.path.exists(path) and os.path.getsize(path) > 0
+        if not downloaded_existing:
             temporary = path + ".part"
             with get_fonte(segment_url, referer=ref, stream=True, cookies=segment_cookies,
                            extra_headers=headers, attempts=attempts) as response, open(temporary, "wb") as output:
@@ -338,11 +348,16 @@ def baixar_hls(master_url: str, destino: str, cb=None, referer: str | None = Non
                         control.checkpoint()
                     if chunk:
                         output.write(chunk)
+                        with completed_lock:
+                            downloaded_bytes += len(chunk)
+                            if cb:
+                                cb(completed, len(segments), downloaded_bytes, 0)
             os.replace(temporary, path)
-        if cb:
-            with completed_lock:
-                completed += 1
+        with completed_lock:
+            completed += 1
+            if downloaded_existing:
                 downloaded_bytes += os.path.getsize(path)
+            if cb:
                 cb(completed, len(segments), downloaded_bytes, 0)
         return path
 
@@ -363,7 +378,7 @@ def baixar_hls(master_url: str, destino: str, cb=None, referer: str | None = Non
                 if control:
                     try:
                         control.checkpoint()
-                    except (DownloadPaused, DownloadCancelled):
+                    except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
                         try:
                             process.terminate()
                         except ProcessLookupError:
@@ -386,7 +401,7 @@ def baixar_hls(master_url: str, destino: str, cb=None, referer: str | None = Non
         if os.path.exists(destino):
             os.remove(destino)
         raise RuntimeError("ffmpeg não encontrado; instale ffmpeg para juntar vídeos HLS") from exc
-    except (DownloadPaused, DownloadCancelled):
+    except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
         if os.path.exists(destino):
             os.remove(destino)
         raise
@@ -457,11 +472,12 @@ def baixar_hls_ffmpeg(master_url: str, destino: str, cb=None,
             if not chunk:
                 continue
             buffer += chunk
-            if buffer.startswith("out_time_ms=") and duration > 0:
+            if buffer.startswith("out_time_ms="):
                 try:
                     elapsed = int(buffer.split("=", 1)[1]) / 1_000_000
                     if cb:
-                        cb(min(elapsed, duration), duration, 0, 0)
+                        total = duration if duration > 0 else 0
+                        cb(min(elapsed, total) if total else elapsed, total, 0, 0)
                 except ValueError:
                     pass
             buffer = ""
@@ -470,7 +486,7 @@ def baixar_hls_ffmpeg(master_url: str, destino: str, cb=None,
         if not os.path.isfile(temporary) or not os.path.getsize(temporary):
             raise RuntimeError("ffmpeg não gerou o arquivo HLS")
         os.replace(temporary, destino)
-    except (DownloadPaused, DownloadCancelled):
+    except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
         if process.poll() is None:
             process.terminate()
             try:
@@ -521,12 +537,16 @@ def baixar(fontes: list[str | dict], destino_base: str, cb=None,
                 baixar_mp4(url, output, cb, referer, control, headers,
                            attempts=2 if isinstance(fonte, dict) else None)
             return output
-        except (DownloadPaused, DownloadCancelled):
+        except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
             raise
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {str(exc)[:120]}")
             if os.path.exists(output):
                 os.remove(output)
     if errors:
+        if control:
+            control.checkpoint()
         raise RuntimeError("; ".join(errors[-3:]))
+    if control:
+        control.checkpoint()
     raise RuntimeError("nenhuma fonte de download disponível")

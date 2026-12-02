@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import threading
@@ -987,16 +988,27 @@ def _espera(cabecalho: str | None, tentativa: int) -> float:
     return espera
 
 
+def _aguardar_com_controle(control, segundos: float) -> None:
+    fim = time.monotonic() + max(0.0, segundos)
+    while True:
+        control.checkpoint()
+        restante = fim - time.monotonic()
+        if restante <= 0:
+            return
+        time.sleep(min(0.25, restante))
+
+
 def _baixar_requests(cand: dict, temporary: Path, progress, control) -> bool:
     cab = _headers_download(cand)
     cab["Range"] = "bytes=0-"
     for tentativa in range(1, 3):
+        control.checkpoint()
         try:
             with requests.get(cand["url"], headers=cab, stream=True, timeout=TIMEOUT,
                               allow_redirects=True) as resposta:
                 if resposta.status_code in (403, 429):
                     if tentativa < 2:
-                        time.sleep(_espera(resposta.headers.get("retry-after"), tentativa))
+                        _aguardar_com_controle(control, _espera(resposta.headers.get("retry-after"), tentativa))
                         continue
                     return False
                 if resposta.status_code not in (200, 206):
@@ -1014,7 +1026,7 @@ def _baixar_requests(cand: dict, temporary: Path, progress, control) -> bool:
         except (requests.RequestException, OSError):
             if tentativa >= 2:
                 return False
-            time.sleep(_espera(None, tentativa))
+            _aguardar_com_controle(control, _espera(None, tentativa))
     return False
 
 
@@ -1025,12 +1037,13 @@ def _baixar_proxy(cand: dict, temporary: Path, progress, control) -> bool:
     referer = (cand.get("headers") or {}).get("Referer")
     for alvo in _proxificar(url, referer):
         for tentativa in range(1, 3):
+            control.checkpoint()
             try:
                 with requests.get(alvo, headers={"Accept": "*/*", "User-Agent": UA},
                                   stream=True, timeout=(10, 60)) as resposta:
                     if resposta.status_code not in (200, 206):
                         if tentativa < 2:
-                            time.sleep(_espera(resposta.headers.get("retry-after"), tentativa))
+                            _aguardar_com_controle(control, _espera(resposta.headers.get("retry-after"), tentativa))
                             continue
                         break
                     tipo = (resposta.headers.get("Content-Type") or "").lower()
@@ -1052,7 +1065,7 @@ def _baixar_proxy(cand: dict, temporary: Path, progress, control) -> bool:
             except (requests.RequestException, OSError):
                 if tentativa >= 2:
                     break
-                time.sleep(_espera(None, tentativa))
+                _aguardar_com_controle(control, _espera(None, tentativa))
     return False
 
 
@@ -1073,19 +1086,32 @@ def _baixar_ffmpeg(cand: dict, temporary: Path, progress, control, url: str | No
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, bufsize=1)
     try:
-        for linha in proc.stdout or []:
+        while proc.poll() is None:
+            control.checkpoint()
+            if proc.stdout is None:
+                break
+            ready, _, _ = select.select([proc.stdout], [], [], 0.25)
+            if not ready:
+                continue
+            linha = proc.stdout.readline()
+            if not linha:
+                continue
             linha = linha.strip()
-            if linha.startswith("out_time_ms=") and duration > 0:
+            if linha.startswith("out_time_ms="):
                 try:
-                    feito = int(linha.split("=", 1)[1])
-                    total = int(duration * 1_000_000)
-                    progress(min(feito, total), total, min(feito, total), total)
+                    elapsed = int(linha.split("=", 1)[1])
+                    total = int(duration * 1_000_000) if duration > 0 else 0
+                    feito = min(elapsed, total) if total else elapsed
+                    progress(feito, total, 0, 0)
                 except ValueError:
                     pass
-            control.checkpoint()
-    except core.DownloadPaused:
+    except (core.DownloadPaused, core.DownloadResolveTimeout):
         proc.terminate()
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         raise
     finally:
         if proc.poll() is None:
@@ -1114,14 +1140,26 @@ def _baixar_ytdlp(cand: dict, alvo: Path, progress, control) -> str | None:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, bufsize=1)
     try:
-        for linha in proc.stdout or []:
+        while proc.poll() is None:
             control.checkpoint()
+            if proc.stdout is None:
+                break
+            ready, _, _ = select.select([proc.stdout], [], [], 0.25)
+            if not ready:
+                continue
+            linha = proc.stdout.readline()
+            if not linha:
+                continue
             medido = _progresso(linha.strip())
-            if medido and medido[1]:
+            if medido and medido[0] > 0:
                 progress(medido[0], medido[1], medido[0], medido[1])
-    except core.DownloadPaused:
+    except (core.DownloadPaused, core.DownloadResolveTimeout):
         proc.terminate()
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         raise
     finally:
         if proc.poll() is None:
@@ -1147,7 +1185,7 @@ def baixar_ytdlp(cand: dict, output_base: str, progress, control) -> str | None:
     hls = (bool(cand.get("hls")) or ".m3u8" in str(cand.get("url", "")).lower()
            or _ja_proxied(str(cand.get("url", ""))))
     if ESPERA_DOWNLOAD > 0:
-        time.sleep(ESPERA_DOWNLOAD)
+        _aguardar_com_controle(control, ESPERA_DOWNLOAD)
     if hls:
         if not cand.get("sem_proxy") and not _ja_proxied(str(cand["url"])):
             for alvo_prox in _proxificar(str(cand["url"]),
@@ -1172,7 +1210,7 @@ def baixar_ytdlp(cand: dict, output_base: str, progress, control) -> str | None:
             return str(final)
         temporary.unlink(missing_ok=True)
         if tentativa < TENTATIVAS_DOWNLOAD:
-            time.sleep(_espera(None, tentativa))
+            _aguardar_com_controle(control, _espera(None, tentativa))
     if not hls and _baixar_ffmpeg(cand, temporary, progress, control):
         os.replace(temporary, final)
         return str(final)
