@@ -933,12 +933,15 @@ def resolver_fontes(sources: Iterable[dict], control, provider_offset: int = 0) 
         except (ResolveError, requests.RequestException, subprocess.SubprocessError,
                 OSError, ValueError, KeyError, TypeError) as exc:
             erros.append(f"{provider or 'fonte'}: {str(exc)[:90]}")
+            control.checkpoint()
             continue
-        except (core.DownloadPaused, core.DownloadCancelled):
+        except (core.DownloadPaused, core.DownloadCancelled, core.DownloadResolveTimeout):
             raise
         except Exception as exc:
             erros.append(f"{provider or 'fonte'}: {type(exc).__name__}")
+            control.checkpoint()
             continue
+        control.checkpoint()
         if len(saida) >= MAX_CANDIDATOS:
             break
     if not saida:

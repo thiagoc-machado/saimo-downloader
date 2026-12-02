@@ -42,11 +42,16 @@ class DownloadCancelled(Exception):
     """Sinaliza cancelamento; o worker remove os dados do job."""
 
 
+class DownloadResolveTimeout(Exception):
+    """Sinaliza que a resolução de fontes passou do limite de tempo."""
+
+
 class DownloadControl:
     def __init__(self):
         self._lock = threading.Lock()
         self._paused = False
         self._cancelled = False
+        self._resolve_deadline: float | None = None
 
     def pause(self) -> None:
         with self._lock:
@@ -61,12 +66,29 @@ class DownloadControl:
             self._cancelled = True
             self._paused = False
 
+    def start_resolving(self, timeout_seconds: float) -> None:
+        with self._lock:
+            self._resolve_deadline = time.monotonic() + max(0, timeout_seconds)
+
+    def finish_resolving(self) -> None:
+        with self._lock:
+            deadline = self._resolve_deadline
+            self._resolve_deadline = None
+            if self._cancelled:
+                raise DownloadCancelled()
+            if self._paused:
+                raise DownloadPaused()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise DownloadResolveTimeout()
+
     def checkpoint(self) -> None:
         with self._lock:
             if self._cancelled:
                 raise DownloadCancelled()
             if self._paused:
                 raise DownloadPaused()
+            if self._resolve_deadline is not None and time.monotonic() >= self._resolve_deadline:
+                raise DownloadResolveTimeout()
 
 
 def session() -> requests.Session:

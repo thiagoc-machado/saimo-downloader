@@ -38,6 +38,8 @@ TOKEN = os.getenv("SAIMO_TOKEN", "")
 TMDB_TOKEN = os.getenv("SAIMO_TMDB_TOKEN", "").strip()
 TMDB_API_KEY = os.getenv("SAIMO_TMDB_API_KEY", "").strip()
 PARALELO = max(1, min(8, int(os.getenv("SAIMO_PARALLEL", "2"))))
+RESOLVER_TIMEOUT_SECONDS = 10 * 60
+MAX_RESOLVER_TIMEOUT_RETRIES = 3
 POSTERS = Path(os.getenv("SAIMO_POSTERS", "./static/posters")).expanduser().resolve()
 DB.parent.mkdir(parents=True, exist_ok=True)
 Path(core.DESTINO).mkdir(parents=True, exist_ok=True)
@@ -215,7 +217,8 @@ def preparar_armazenamento() -> None:
             id INTEGER PRIMARY KEY, titulo TEXT NOT NULL, arquivo TEXT, status TEXT NOT NULL,
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
             concluido_em TEXT, erro_em TEXT, task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
-            item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT, iniciado_em TEXT, resolvendo_desde TEXT)""")
+            item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT, iniciado_em TEXT, resolvendo_desde TEXT,
+            resolver_timeouts INTEGER NOT NULL DEFAULT 0)""")
         columns = {row[1] for row in con.execute("PRAGMA table_info(jobs)")}
         if "task_json" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN task_json TEXT")
@@ -240,6 +243,8 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE jobs ADD COLUMN iniciado_em TEXT")
         if "resolvendo_desde" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN resolvendo_desde TEXT")
+        if "resolver_timeouts" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN resolver_timeouts INTEGER NOT NULL DEFAULT 0")
         for row in con.execute(
                 "SELECT id,criado,diagnostico FROM jobs WHERE status='erro' AND erro_em IS NULL").fetchall():
             error_at = row["criado"]
@@ -621,6 +626,7 @@ def worker() -> None:
             control.checkpoint()
             phase = "resolvendo fontes"
             is_original = task_data.get("version") == "orig"
+            control.start_resolving(RESOLVER_TIMEOUT_SECONDS)
             if is_original:
                 quality = int(task_data.get("max_h") or 1080)
                 sources = [dict(source, max_h=quality) if isinstance(source, dict) else source
@@ -629,6 +635,8 @@ def worker() -> None:
                     sources, control, int(task_data.get("provider_offset") or 0))
             else:
                 resolved = core.resolver_fontes(sources, control)
+            control.finish_resolving()
+            con.execute("UPDATE jobs SET resolver_timeouts=0 WHERE id=?", (job_id,))
             task_data["_diagnostic_resolved_candidates"] = resolved
             if not resolved:
                 error_message = "sem fonte disponível"
@@ -640,6 +648,12 @@ def worker() -> None:
                             (error_message, diagnostic, job_id))
                 con.commit()
                 continue
+
+            with controle_lock:
+                control.checkpoint()
+                con.execute("UPDATE jobs SET status='baixando',resolvendo_desde=NULL,aviso=NULL WHERE id=?",
+                            (job_id,))
+                con.commit()
 
             last_progress = {"time": 0.0, "units": -1.0}
 
@@ -726,6 +740,41 @@ def worker() -> None:
                                 "resolvendo_desde=NULL WHERE id=?",
                                 (_sanitizar_diagnostico_texto(error_message, 1000), diagnostic, job_id))
                 con.commit()
+        except core.DownloadResolveTimeout:
+            requeue_task = None
+            with controle_lock:
+                row = con.execute("SELECT status,resolver_timeouts FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row and row["status"] == "cancelando":
+                    limpar_dados_job(output_base)
+                    con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,aviso=NULL,"
+                                "resolvendo_desde=NULL WHERE id=?", (job_id,))
+                elif row and row["status"] in ("pausando", "pausado"):
+                    con.execute("UPDATE jobs SET status='pausado',erro=NULL,aviso=NULL,resolvendo_desde=NULL WHERE id=?",
+                                (job_id,))
+                elif row and row["status"] == "resolvendo":
+                    timeout_count = int(row["resolver_timeouts"] or 0) + 1
+                    if timeout_count <= MAX_RESOLVER_TIMEOUT_RETRIES:
+                        notice = (f"A resolução passou de 10 minutos; tentativa automática "
+                                  f"{timeout_count}/{MAX_RESOLVER_TIMEOUT_RETRIES} movida para o fim da fila.")
+                        con.execute("UPDATE jobs SET status='fila',resolver_timeouts=?,erro=NULL,diagnostico=NULL,"
+                                    "erro_em=NULL,aviso=?,resolvendo_desde=NULL WHERE id=?",
+                                    (timeout_count, notice, job_id))
+                        retry_sources = task_data.get("sources", sources)
+                        retry_output = task_data.get("output_base", output_base)
+                        requeue_task = (job_id, title, retry_sources, retry_output)
+                    else:
+                        error_message = ("A resolução de fontes excedeu 10 minutos após "
+                                         f"{MAX_RESOLVER_TIMEOUT_RETRIES} reencaminhamentos automáticos.")
+                        diagnostic = _salvar_diagnostico_job(
+                            con, job_id, title, task_data, phase, error_message,
+                            attempts=[{"fase": phase, "erro": error_message}],
+                            exception_type=core.DownloadResolveTimeout.__name__)
+                        con.execute("UPDATE jobs SET status='erro',resolver_timeouts=?,erro=?,diagnostico=?,"
+                                    "erro_em=CURRENT_TIMESTAMP,aviso=NULL,resolvendo_desde=NULL WHERE id=?",
+                                    (timeout_count, error_message, diagnostic, job_id))
+                con.commit()
+            if requeue_task:
+                enfileirar(requeue_task)
         except core.DownloadPaused:
             row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row and row["status"] == "cancelando":
@@ -752,7 +801,7 @@ def worker() -> None:
                     con, job_id, title, task_data, phase, error_message,
                     attempts=attempts or _tentativas_do_erro(error_message, phase),
                     exception_type=type(exc).__name__, traceback_text=traceback.format_exc())
-                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
+                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,aviso=NULL,"
                             "resolvendo_desde=NULL WHERE id=?",
                             (error_message[:200], diagnostic, job_id))
             con.commit()
@@ -1473,7 +1522,7 @@ def retry_all_jobs(req: Request):
                     raise ValueError("payload inválido")
                 job_id = int(row["id"])
                 updated = con.execute(
-                    "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,bytes_done=0,bytes_total=0,arquivo=NULL "
+                    "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,bytes_done=0,bytes_total=0,arquivo=NULL,resolver_timeouts=0 "
                     "WHERE id=? AND status='erro'", (job_id,)
                 ).rowcount
                 if updated:
@@ -1514,7 +1563,7 @@ def retry_series_group(req: Request, job_id: int):
                         raise ValueError("payload inválido")
                     updated = con.execute(
                         "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,"
-                        "bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL "
+                        "bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL,resolver_timeouts=0 "
                         "WHERE id=? AND hidden=0 AND status='erro'", (row["id"],)).rowcount
                     if updated:
                         tasks.append((int(row["id"]), row["titulo"], sources, output_base))
@@ -1656,7 +1705,7 @@ async def retry_job(req: Request, job_id: int):
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                 raise HTTPException(409, "dados do download não permitem nova tentativa")
             updated = con.execute(
-                "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL "
+                "UPDATE jobs SET status='fila',pct=0,erro=NULL,diagnostico=NULL,erro_em=NULL,bytes_done=0,bytes_total=0,arquivo=NULL,aviso=NULL,resolver_timeouts=0 "
                 "WHERE id=? AND status=?", (job_id, retry_status)).rowcount
             if not updated:
                 raise HTTPException(409, "o download mudou de estado; atualize a lista")
