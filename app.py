@@ -265,6 +265,10 @@ def preparar_armazenamento() -> None:
         con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_item_status ON jobs(item_id,status)")
         con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_hidden_status_id ON jobs(hidden,status,id DESC)")
         con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_hidden_status_error ON jobs(hidden,status,erro_em DESC,id DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_hidden_status_completed "
+                    "ON jobs(hidden,status,COALESCE(concluido_em,criado) DESC,id DESC)")
+        con.execute("CREATE INDEX IF NOT EXISTS ix_jobs_completed_file_path ON jobs(arquivo,id DESC) "
+                    "WHERE status='concluido' AND arquivo IS NOT NULL AND arquivo!=''")
         con.executescript("""
         CREATE TABLE IF NOT EXISTS catalog_sync_status(
           id INTEGER PRIMARY KEY CHECK(id=1), status TEXT NOT NULL DEFAULT 'ocioso',
@@ -1857,36 +1861,55 @@ def _contagens_jobs() -> dict[str, int]:
 
 
 @app.get("/api/arquivos")
-def files(req: Request):
+def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
+          limite: int = 25):
     checar(req)
-    starts_by_file = {}
+    limite = max(1, min(100, limite))
+    root = Path(core.DESTINO).resolve()
+    pages = {
+        "movies": max(0, pagina_filmes),
+        "series": max(0, pagina_series),
+    }
+    result = {}
     with session() as con:
-        completed_jobs = con.execute(
-            "SELECT arquivo,iniciado_em,criado FROM jobs "
-            "WHERE hidden=0 AND status='concluido' AND arquivo IS NOT NULL AND arquivo!='' "
-            "ORDER BY COALESCE(concluido_em,criado) DESC,id DESC").fetchall()
-    for job in completed_jobs:
-        starts_by_file.setdefault(os.path.normpath(job["arquivo"]), {
-            "inicio": job["iniciado_em"] or job["criado"],
-            "aproximado": not bool(job["iniciado_em"])})
-    result = []
-    for root, _, names in os.walk(core.DESTINO):
-        for name in names:
-            if name.lower().endswith((".mp4", ".mkv")):
-                path = os.path.join(root, name)
+        for folder in ("movies", "series"):
+            path_pattern = f"{folder}/%"
+            total = con.execute(
+                "SELECT COUNT(DISTINCT arquivo) FROM jobs "
+                "WHERE status='concluido' AND arquivo LIKE ? AND arquivo!=''",
+                (path_pattern,)).fetchone()[0]
+            total = int(total or 0)
+            page_count = (total + limite - 1) // limite
+            page = min(pages[folder], max(0, page_count - 1))
+            rows = con.execute(
+                "WITH latest AS ("
+                " SELECT arquivo,MAX(id) AS id FROM jobs"
+                " WHERE status='concluido' AND arquivo LIKE ? AND arquivo!=''"
+                " GROUP BY arquivo"
+                ") SELECT j.arquivo,j.iniciado_em,j.criado"
+                " FROM latest l JOIN jobs j ON j.id=l.id"
+                " ORDER BY COALESCE(j.concluido_em,j.criado) DESC,j.id DESC"
+                " LIMIT ? OFFSET ?",
+                (path_pattern, limite, page * limite)).fetchall()
+            entries = []
+            for row in rows:
+                relative = os.path.normpath(row["arquivo"])
+                path = (root / relative).resolve()
                 try:
-                    stats = os.stat(path)
-                except OSError:
+                    path.relative_to(root)
+                    stats = path.stat()
+                except (OSError, ValueError):
                     continue
-                relative = os.path.relpath(path, core.DESTINO)
-                start_info = starts_by_file.get(os.path.normpath(relative), {})
-                result.append({"nome": relative, "tamanho": stats.st_size,
-                               "modificado": stats.st_mtime,
-                               "inicio": start_info.get("inicio"),
-                               "inicio_aproximado": start_info.get("aproximado", False),
-                               "url": ticket_media(relative)})
-    return {"arquivos": sorted(result,
-                               key=lambda entry: (-entry["modificado"], entry["nome"].casefold()))}
+                if path.suffix.lower() not in (".mp4", ".mkv") or not path.is_file():
+                    continue
+                entries.append({"nome": relative, "tamanho": stats.st_size,
+                                "modificado": stats.st_mtime,
+                                "inicio": row["iniciado_em"] or row["criado"],
+                                "inicio_aproximado": not bool(row["iniciado_em"]),
+                                "url": ticket_media(relative)})
+            result[folder] = {"arquivos": entries, "total": total,
+                              "pagina": page, "paginas": page_count}
+    return result
 
 
 def media_path(relative: str) -> str:
@@ -1921,8 +1944,10 @@ def remove_media(req: Request, caminho: str):
 
 
 @app.get("/api/config")
-def config(req: Request):
+def config(req: Request, somente_pasta: bool = False):
     checar(req)
+    if somente_pasta:
+        return {"pasta": core.DESTINO}
     with session() as con:
         item_count = con.execute("SELECT COUNT(*) FROM items").fetchone()[0]
         poster_rows = con.execute(

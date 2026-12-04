@@ -7,6 +7,7 @@
   <title>Saimo local</title>
   <style>
     :root{color-scheme:dark;--bg:#101318;--panel:#191e25;--panel2:#202731;--line:#303944;--text:#f4f6f8;--muted:#98a3af;--accent:#67e8d5;--danger:#ff8585}
+    .panel-loading{display:flex;align-items:center;justify-content:center;gap:9px;min-height:54px;padding:14px;color:var(--muted);font-size:12px}.loading-spinner{width:15px;height:15px;flex:none;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:loading-spin .75s linear infinite}@keyframes loading-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.loading-spinner{animation:none}}
     *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
     button,input,select{font:inherit} button{color:inherit;cursor:pointer} .top{position:sticky;top:0;z-index:5;background:#101318ed;border-bottom:1px solid var(--line);backdrop-filter:blur(12px)}
     .toolbar{max-width:1440px;margin:auto;padding:13px 22px;display:flex;align-items:center;gap:14px}.brand{font-size:17px;font-weight:750;letter-spacing:.02em;color:var(--accent);white-space:nowrap}
@@ -90,6 +91,7 @@
       <div id="download-summary" class="download-summary" aria-live="polite"></div>
       <section class="storage-panel" aria-labelledby="storage-heading">
         <h3 id="storage-heading" class="storage-heading">Armazenamento do disco de downloads</h3>
+        <div id="storage-loading" class="panel-loading" role="status" hidden><span class="loading-spinner" aria-hidden="true"></span><span>Carregando armazenamento…</span></div>
         <div class="storage-values"><span>Total: <strong id="storage-total">—</strong></span><span>Usado: <strong id="storage-used">—</strong></span><span>Livre: <strong id="storage-free">—</strong></span><span id="storage-percent">—</span></div>
         <div class="storage-bar" role="progressbar" aria-label="Espaço usado no disco de downloads" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="storage-bar-fill" class="storage-bar-fill"></div></div>
       </section>
@@ -168,11 +170,13 @@
     const catalogFilters = {actor:'', director:'', genre:'', year:'', overview:''};
     let noveltyPage = 0, noveltyTotalAdded = 0, noveltyTotalRemoved = 0, noveltyLoading = false;
     let syncStartedAt = 0, activeTab = 'catalog', lastSyncStatus = null;
-    let refreshingDownloads = false, lastFilesRefresh = 0, destinationLoaded = false;
-    let completedPage = 0, completedTotal = -1, completedRefreshing = false, lastStorageRefresh = 0;
-    let jobsPage = 0, jobsTotal = -1, failedPage = 0, failedTotal = -1;
+    let refreshingDownloads = false, jobsLoaded = false, lastFilesRefresh = 0, lastFilesAttempt = 0, filesRefreshing = false, filesRefreshPending = false, filesRefreshPendingReset = false, filesRefreshPendingPages = null, filesLoaded = false;
+    let destinationLoaded = false, destinationRefreshing = false, lastDestinationAttempt = 0, storageLoaded = false, lastStorageRefresh = 0, lastStorageAttempt = 0, storageRefreshing = false;
+    let completedPage = 0, completedTotal = -1, completedRefreshing = false, completedLoaded = false, lastCompletedAttempt = 0;
+    let jobsPage = 0, jobsTotal = -1, failedPage = 0, failedTotal = -1, failedGroupCount = 0, failedRefreshing = false, failedLoaded = false, lastFailedAttempt = 0, failedRefreshPending = false, failedRefreshPendingPage = null;
+    let observedFailedCount = -1, observedCompletedCount = -1;
     const failedExpandedGroups = new Set();
-    let fileEntries = [], filePages = {movies:0,series:0};
+    let fileEntries = {movies:[],series:[]}, filePages = {movies:0,series:0}, fileDisplayedPages = {movies:0,series:0}, fileTotals = {movies:0,series:0}, filePageCounts = {movies:0,series:0};
     const progressSamples = new Map();
     const headers = () => token ? {'x-token': token} : {};
     async function api(url, options = {}) {
@@ -186,6 +190,22 @@
       return result;
     }
     function message(target, text) { target.textContent = text; }
+    function panelStateNode(text, loading=false) {
+      const state=document.createElement('div');state.className=loading?'panel-loading':'file-empty';state.setAttribute('role',loading?'status':'alert');
+      if(loading){const spinner=document.createElement('span');spinner.className='loading-spinner';spinner.setAttribute('aria-hidden','true');state.append(spinner);}
+      const label=document.createElement('span');label.textContent=text;state.append(label);return state;
+    }
+    function setPanelLoading(target,text,table=false) {
+      target.replaceChildren();target.setAttribute('aria-busy','true');const state=panelStateNode(text,true);
+      if(table){const row=document.createElement('tr'),cell=document.createElement('td');cell.className='file-empty';cell.colSpan=3;cell.append(state);row.append(cell);target.append(row);}
+      else target.append(state);
+    }
+    function setPanelError(target,text,table=false) {
+      target.replaceChildren();target.setAttribute('aria-busy','false');const state=panelStateNode(text);
+      if(table){const row=document.createElement('tr'),cell=document.createElement('td');cell.className='file-empty';cell.colSpan=3;cell.append(state);row.append(cell);target.append(row);}
+      else target.append(state);
+    }
+    function markPanelReady(target) { target.setAttribute('aria-busy','false'); }
     function catalogKind() { return activeTab === 'en' ? enKind : $('#kind').value; }
     function countCatalogFilters() {
       return Object.values(catalogFilters).filter(Boolean).length +
@@ -337,7 +357,6 @@
               :'Catálogo ainda não sincronizado. Execute: python sync_catalog.py --imagens (ou docker compose exec saimo python sync_catalog.py --imagens).');
         }
       } catch(error) { if(generation===queryGeneration)console.warn('Não foi possível contar os títulos do catálogo:',error); }
-      finally { if(generation===queryGeneration&&alphabetDirty)loadAlphabetIndex(); }
     }
     async function loadPage() {
       if (loading || (page > 0 && total !== null && $('#grid').childElementCount >= total)) return;
@@ -355,6 +374,7 @@
         }
         if(requestedPage===0){
           void loadCatalogCount(generation);
+          if(alphabetDirty)void loadAlphabetIndex();
         }
         page += 1;
         const hasMore = result.items.length === 60 || (total !== null && $('#grid').childElementCount < total);
@@ -760,15 +780,19 @@
       $('#storage-bar-fill').style.width=`${percent}%`;
       $('.storage-bar').setAttribute('aria-valuenow',percent.toFixed(1));
       $('.storage-bar').setAttribute('aria-valuetext',`${formatBytes(free)} livres de ${formatBytes(total)}`);
+      $('#storage-loading').hidden=true;$('#storage-panel').setAttribute('aria-busy','false');storageLoaded=true;
     }
     async function loadCompletedJobs(page=completedPage) {
       if(completedRefreshing)return;
       completedRefreshing=true;
+      lastCompletedAttempt=Date.now();
+      const list=$('#completed-list');
+      if(!completedLoaded)setPanelLoading(list,'Carregando downloads concluídos…');
       $('#completed-prev').disabled=true;$('#completed-next').disabled=true;
       try {
         const result=await api(`/api/jobs/completed?pagina=${Math.max(0,page)}&limite=25`);
         completedPage=Number(result.pagina)||0;completedTotal=Number(result.total)||0;
-        const list=$('#completed-list');list.replaceChildren();
+        list.replaceChildren();markPanelReady(list);completedLoaded=true;
         if(!result.jobs.length){const empty=document.createElement('div');empty.className='file-empty';empty.textContent='Nenhum download concluído.';list.append(empty);}
         for(const job of result.jobs){
           const row=document.createElement('div');row.className='completed-row';
@@ -784,9 +808,69 @@
         $('#completed-prev').disabled=completedPage<=0;
         $('#completed-next').disabled=completedPage+1>=pages;
       } catch(error) {
-        const list=$('#completed-list');list.replaceChildren();const message=document.createElement('div');message.className='file-empty';message.textContent=`Não foi possível carregar concluídos: ${error.message}`;list.append(message);
-        $('#completed-page').textContent='Erro ao carregar';
+        if(!completedLoaded){setPanelError(list,`Não foi possível carregar concluídos: ${error.message}`);$('#completed-page').textContent='Erro ao carregar';}
+        else {const pages=Math.ceil(completedTotal/25);$('#completed-prev').disabled=completedPage<=0;$('#completed-next').disabled=completedPage+1>=pages;}
       } finally { completedRefreshing=false; }
+    }
+    async function loadFailedJobs(force=false) {
+      if(failedRefreshing){if(force){failedRefreshPending=true;failedRefreshPendingPage=failedPage;}return;}
+      if(!force&&Date.now()-lastFailedAttempt<15000)return;
+      failedRefreshing=true;lastFailedAttempt=Date.now();
+      const list=$('#failed-jobs'),scroll=$('.failed-list-scroll'),scrollTop=scroll.scrollTop;
+      if(!failedLoaded){setPanelLoading(list,'Carregando downloads com erro…');$('#failed-page').textContent='Carregando…';}
+      $('#failed-prev').disabled=true;$('#failed-next').disabled=true;
+      try {
+        const result=await api(`/api/jobs/failed?pagina=${failedPage}&limite=25`);
+        failedPage=Number(result.pagina)||0;failedTotal=Number(result.total)||0;
+        const pages=Number(result.paginas)||0;failedGroupCount=Number(result.grupos)||0;const entries=result.entries||result.jobs.map(job=>({tipo:'job',jobs:[job]}));
+        $('#failed-heading').textContent=`Com erro · ${failedTotal.toLocaleString('pt-BR')}`;
+        $('#failed-page').textContent=failedTotal?`Página ${failedPage+1} de ${pages} · ${failedTotal.toLocaleString('pt-BR')} downloads em ${Number(result.grupos)||0} grupos/itens`:'0 itens';
+        $('#failed-prev').disabled=failedPage<=0;$('#failed-next').disabled=failedPage+1>=pages;$('#retry-all').disabled=failedTotal===0;
+        list.replaceChildren();markPanelReady(list);failedLoaded=true;
+        if(!entries.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='Nenhum download com erro.';list.append(empty);}
+        for(const entry of entries)list.append(renderFailedEntry(entry));
+        scroll.scrollTop=scrollTop;
+      } catch(error) {
+        if(!failedLoaded){setPanelError(list,`Não foi possível carregar downloads com erro: ${error.message}`);$('#failed-page').textContent='Erro ao carregar';}
+        else {$('#failed-prev').disabled=failedPage<=0;$('#failed-next').disabled=failedPage+1>=Math.ceil(failedGroupCount/25);}
+      } finally {
+        failedRefreshing=false;
+        if(failedRefreshPending){failedRefreshPending=false;if(failedRefreshPendingPage!==null)failedPage=failedRefreshPendingPage;failedRefreshPendingPage=null;void loadFailedJobs(true);}
+      }
+    }
+    async function loadFiles(resetPosition=false,force=false) {
+      if(filesRefreshing){if(force){filesRefreshPending=true;filesRefreshPendingReset=filesRefreshPendingReset||resetPosition;filesRefreshPendingPages={...filePages};}return;}
+      if(resetPosition)filePages={movies:0,series:0};
+      filesRefreshing=true;lastFilesAttempt=Date.now();
+      if(!filesLoaded){setPanelLoading($('#movie-files'),'Carregando arquivos…',true);setPanelLoading($('#series-files'),'Carregando arquivos…',true);$('#movie-prev').disabled=true;$('#movie-next').disabled=true;$('#series-prev').disabled=true;$('#series-next').disabled=true;}
+      try {
+        const params=new URLSearchParams({pagina_filmes:String(filePages.movies),pagina_series:String(filePages.series),limite:'25'});
+        const data=await api(`/api/arquivos?${params}`);
+        renderFiles(data);filesLoaded=true;lastFilesRefresh=Date.now();
+      } catch(error) {
+        if(!filesLoaded){setPanelError($('#movie-files'),`Não foi possível carregar filmes: ${error.message}`,true);setPanelError($('#series-files'),`Não foi possível carregar séries: ${error.message}`,true);$('#movie-page').textContent='Erro ao carregar';$('#series-page').textContent='Erro ao carregar';}
+        else {filePages={...fileDisplayedPages};renderFilePage('movies');renderFilePage('series');}
+      } finally {
+        filesRefreshing=false;
+        if(filesRefreshPending){const reset=filesRefreshPendingReset,pendingPages=filesRefreshPendingPages;filesRefreshPending=false;filesRefreshPendingReset=false;filesRefreshPendingPages=null;if(!reset&&pendingPages)filePages=pendingPages;void loadFiles(reset,true);}
+      }
+    }
+    async function loadStorage() {
+      if(storageRefreshing)return;
+      storageRefreshing=true;lastStorageAttempt=Date.now();
+      if(!storageLoaded){const loading=$('#storage-loading');loading.replaceChildren(panelStateNode('Carregando armazenamento…',true));loading.hidden=false;$('#storage-panel').setAttribute('aria-busy','true');}
+      try { renderStorage(await api('/api/storage'));lastStorageRefresh=Date.now(); }
+      catch(error) {
+        if(!storageLoaded){const loading=$('#storage-loading');loading.replaceChildren(panelStateNode(`Não foi possível carregar armazenamento: ${error.message}`));loading.hidden=false;$('#storage-panel').setAttribute('aria-busy','false');}
+      } finally { storageRefreshing=false; }
+    }
+    async function loadDestination() {
+      if(destinationLoaded||destinationRefreshing||Date.now()-lastDestinationAttempt<30000)return;
+      destinationRefreshing=true;
+      lastDestinationAttempt=Date.now();
+      try {const config=await api('/api/config?somente_pasta=true');$('#destination').textContent=`Pasta: ${config.pasta}`;destinationLoaded=true;}
+      catch(error){$('#destination').textContent=`Não foi possível carregar a pasta: ${error.message}`;}
+      finally{destinationRefreshing=false;}
     }
     function sanitizeDiagnosticText(value) {
       let text=String(value??'');
@@ -931,60 +1015,41 @@
     async function refreshDownloads() {
       if (refreshingDownloads) return;
       refreshingDownloads = true;
+      if(!jobsLoaded)setPanelLoading($('#jobs'),'Carregando fila…');
+      if(!failedLoaded)setPanelLoading($('#failed-jobs'),'Carregando downloads com erro…');
+      if(!filesLoaded){setPanelLoading($('#movie-files'),'Carregando arquivos…',true);setPanelLoading($('#series-files'),'Carregando arquivos…',true);}
+      if(!completedLoaded)setPanelLoading($('#completed-list'),'Carregando downloads concluídos…');
       try {
         const jobData = await api(`/api/jobs?pagina=${jobsPage}&limite=25`);
         const failedCount=Number(jobData.counts?.erro||0);
-        if(failedTotal>=0&&failedCount>failedTotal)failedPage=0;
-        const failedData=await api(`/api/jobs/failed?pagina=${failedPage}&limite=25`);
+        const now=Date.now();
+        const failedCountChanged=observedFailedCount>=0&&failedCount!==observedFailedCount;
+        if(failedCountChanged)failedPage=0;
+        observedFailedCount=failedCount;
+        const previousCompletedCount=observedCompletedCount;
+        const completedCount=Number(jobData.counts?.concluido||0);
+        const completedCountChanged=previousCompletedCount>=0&&completedCount!==previousCompletedCount;
+        const newCompletion=previousCompletedCount>=0&&completedCount>previousCompletedCount;
+        if(completedCountChanged)completedPage=0;
+        observedCompletedCount=completedCount;
         jobsPage=Number(jobData.pagina)||0;jobsTotal=Number(jobData.total)||0;
         const jobPages=Number(jobData.paginas)||0;
-        failedPage=Number(failedData.pagina)||0;failedTotal=Number(failedData.total)||0;
-        const failedPages=Number(failedData.paginas)||0;
-        const completedCount=Number(jobData.counts?.concluido||0);
-        const completedCountChanged=completedTotal!==completedCount;
-        const newCompletion=completedTotal>=0&&completedCount>completedTotal;
-        if(newCompletion)completedPage=0;
         $('#jobs-page').textContent=jobsTotal?`Página ${jobsPage+1} de ${jobPages} · ${jobsTotal.toLocaleString('pt-BR')} itens`:'0 itens';
         $('#jobs-prev').disabled=jobsPage<=0;
         $('#jobs-next').disabled=jobsPage+1>=jobPages;
-        $('#failed-heading').textContent=`Com erro · ${failedTotal.toLocaleString('pt-BR')}`;
-        $('#failed-page').textContent=failedTotal?`Página ${failedPage+1} de ${failedPages} · ${failedTotal.toLocaleString('pt-BR')} downloads em ${Number(failedData.grupos)||0} grupos/itens`:'0 itens';
-        $('#failed-prev').disabled=failedPage<=0;
-        $('#failed-next').disabled=failedPage+1>=failedPages;
-        $('#retry-all').disabled=failedTotal===0;
-        const now = Date.now();
-        const tasks = [];
-        if (!destinationLoaded) tasks.push(api('/api/config').then(config => { $('#destination').textContent = `Pasta: ${config.pasta}`; destinationLoaded = true; }));
-        if (!lastFilesRefresh || now - lastFilesRefresh > 15000 || newCompletion) tasks.push(api('/api/arquivos').then(data => { renderFiles(data.arquivos,newCompletion); lastFilesRefresh = Date.now(); }));
-        if (now-lastStorageRefresh>30000) tasks.push(api('/api/storage').then(data => { renderStorage(data); lastStorageRefresh=Date.now(); }));
-        await Promise.all(tasks);
-        if(completedCountChanged)await loadCompletedJobs(completedPage);
-        const jobs = $('#jobs'), failedJobs=$('#failed-jobs'), jobsScroll=$('.job-list-scroll'), failedScroll=$('.failed-list-scroll'), jobsScrollTop=jobsScroll.scrollTop, failedScrollTop=failedScroll.scrollTop; jobs.replaceChildren();failedJobs.replaceChildren();
+        $('#failed-heading').textContent=`Com erro · ${failedCount.toLocaleString('pt-BR')}`;
+        $('#retry-all').disabled=failedCount===0;
+        const jobs=$('#jobs'),jobsScroll=$('.job-list-scroll'),jobsScrollTop=jobsScroll.scrollTop;
+        jobs.replaceChildren();markPanelReady(jobs);jobsLoaded=true;
         let totalSpeed=0;const jobMetrics=new Map(),jobsForMetrics=new Map();
         for(const job of [...(jobData.ativos||[]),...jobData.jobs])jobsForMetrics.set(Number(job.id),job);
         for(const job of jobsForMetrics.values()){const metric=measureJob(job,now);jobMetrics.set(Number(job.id),metric);totalSpeed+=metric.speed;}
         renderSummary(jobData.counts||{},totalSpeed);
         if (!jobData.jobs.length) { const empty = document.createElement('div'); empty.className='empty'; empty.textContent='Não há downloads pendentes ou cancelados.'; jobs.append(empty); }
-        const failedEntries=failedData.entries||failedData.jobs.map(job=>({tipo:'job',jobs:[job]}));
-        if (!failedEntries.length) { const empty = document.createElement('div'); empty.className='empty'; empty.textContent='Nenhum download com erro.'; failedJobs.append(empty); }
         for (const job of jobData.jobs) {
           const card = document.createElement('div'); card.className='job';
           const top=document.createElement('div');top.className='job-top';const name=document.createElement('div');name.className='job-name';name.textContent=job.titulo;name.title=job.titulo;const status=document.createElement('div');status.className='job-status';
-          const errorMessage=String(job.erro||'');
-          const noSpace=job.status==='erro'&&/(?:no space left on device|enospc|errno\s*28)/i.test(errorMessage);
-          status.textContent=job.status==='erro'?(noSpace?'Sem espaço':`Erro: ${errorMessage||'falha no download'}`):job.status;
-          if(job.status==='erro'){card.classList.add('job-failed');status.classList.add('job-error');status.title=errorMessage;}
-          top.append(name,status);
-          if(job.status==='erro'){
-            card.append(top);
-            const isOriginal=(()=>{try{return JSON.parse(job.task_json||'{}').version==='orig';}catch{return false;}})();
-            if(isOriginal){const advice=document.createElement('p');advice.className='notice';advice.textContent='Se não funcionar, tente outro servidor, outra qualidade ou repita o download.';card.append(advice);}
-            const actions=document.createElement('div');actions.className='job-actions';
-            const diagnosticButton=document.createElement('button');diagnosticButton.type='button';diagnosticButton.className='job-action';diagnosticButton.textContent='Ver diagnóstico';diagnosticButton.addEventListener('click',()=>openJobDiagnostic(job));actions.append(diagnosticButton);
-            const addRetry=(label,options={})=>{const button=document.createElement('button');button.type='button';button.className='job-action';button.textContent=label;button.addEventListener('click',async()=>{button.disabled=true;try{await api(`/api/jobs/${job.id}/retry`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(options)});jobsPage=0;failedPage=0;await refreshDownloads();showToast('Nova tentativa adicionada à fila.');}catch(error){alert(error.message);button.disabled=false;}});actions.append(button);};
-            if(isOriginal){addRetry('Outro servidor',{outro_servidor:true});addRetry('Outra qualidade',{outra_qualidade:true});}
-            addRetry('Tentar novamente');card.append(actions);failedJobs.append(card);continue;
-          }
+          status.textContent=job.status;top.append(name,status);
           if(job.status==='cancelado'){
             card.append(top);
             const actions=document.createElement('div');actions.className='job-actions';
@@ -1013,9 +1078,19 @@
           if(['fila','resolvendo','baixando','pausando','pausado','cancelando'].includes(job.status)) addAction('Cancelar e apagar dados','cancel',true);
           if(actions.childElementCount) card.append(actions);jobs.append(card);
         }
-        for(const entry of failedEntries)failedJobs.append(renderFailedEntry(entry));
-        jobsScroll.scrollTop=jobsScrollTop;failedScroll.scrollTop=failedScrollTop;
-      } catch(error) { $('#destination').textContent=error.message; }
+        jobsScroll.scrollTop=jobsScrollTop;
+        if(!destinationLoaded&&now-lastDestinationAttempt>=30000)void loadDestination();
+        const filesDue=!filesLoaded?now-lastFilesAttempt>=15000:newCompletion||now-lastFilesRefresh>=30000;
+        if(filesDue)void loadFiles(newCompletion,newCompletion);
+        if(!failedLoaded||failedCountChanged||now-lastFailedAttempt>=30000)void loadFailedJobs(failedCountChanged);
+        const completedDue=(!completedLoaded&&now-lastCompletedAttempt>=15000)||(completedLoaded&&completedCount!==completedTotal)||now-lastCompletedAttempt>=30000;
+        if(completedDue&&!completedRefreshing)void loadCompletedJobs(completedPage);
+        const storageDue=!storageLoaded?now-lastStorageAttempt>=30000:now-lastStorageRefresh>=30000;
+        if(storageDue)void loadStorage();
+      } catch(error) {
+        if(!jobsLoaded)setPanelError($('#jobs'),`Não foi possível carregar a fila: ${error.message}`);
+        $('#jobs-page').textContent='Erro ao carregar';
+      }
       finally { refreshingDownloads = false; }
     }
     async function clearJobs(scope, button) {
@@ -1041,27 +1116,32 @@
       } catch(error) { alert(error.message); }
       finally { button.disabled=false; }
     }
-    function renderFiles(entries, resetPosition=false) {
-      fileEntries=entries;
-      if(resetPosition){filePages.movies=0;filePages.series=0;}
-      const movieScroll=resetPosition?0:$('#movie-files').closest('.file-table-scroll').scrollTop;
-      const seriesScroll=resetPosition?0:$('#series-files').closest('.file-table-scroll').scrollTop;
+    function renderFiles(data) {
+      const movieScroll=$('#movie-files').closest('.file-table-scroll').scrollTop;
+      const seriesScroll=$('#series-files').closest('.file-table-scroll').scrollTop;
+      for(const folder of ['movies','series']){
+        const result=data[folder]||{};
+        fileEntries[folder]=result.arquivos||[];
+        filePages[folder]=Number(result.pagina)||0;
+        fileDisplayedPages[folder]=filePages[folder];
+        fileTotals[folder]=Number(result.total)||0;
+        filePageCounts[folder]=Number(result.paginas)||0;
+      }
       renderFilePage('movies');renderFilePage('series');
       $('#movie-files').closest('.file-table-scroll').scrollTop=movieScroll;
       $('#series-files').closest('.file-table-scroll').scrollTop=seriesScroll;
+      markPanelReady($('#movie-files'));markPanelReady($('#series-files'));
     }
     function renderFilePage(folder) {
       const selector=folder==='movies'?'#movie-files':'#series-files';
       const pageSelector=folder==='movies'?'#movie-page':'#series-page';
       const prevSelector=folder==='movies'?'#movie-prev':'#series-prev';
       const nextSelector=folder==='movies'?'#movie-next':'#series-next';
-      const files=fileEntries.filter(file=>file.nome.startsWith(`${folder}/`));
-      const pageSize=25,pages=Math.ceil(files.length/pageSize);
-      filePages[folder]=Math.min(filePages[folder],Math.max(0,pages-1));
+      const files=fileEntries[folder]||[],pages=filePageCounts[folder]||0,total=fileTotals[folder]||0;
       const page=filePages[folder],body=$(selector);body.replaceChildren();
-      if (!files.length) { const row=document.createElement('tr');const empty=document.createElement('td');empty.className='file-empty';empty.colSpan=3;empty.textContent='Nenhum arquivo nesta pasta.';row.append(empty);body.append(row); }
-      for(const file of files.slice(page*pageSize,(page+1)*pageSize)){const row=document.createElement('tr');const name=document.createElement('td');const link=document.createElement('a');link.href=file.url;link.target='_blank';link.rel='noopener';link.title=file.nome;link.textContent=file.nome.slice(folder.length+1);name.append(link);const size=document.createElement('td');size.textContent=`${(file.tamanho/1048576).toFixed(1)} MB`;const started=document.createElement('td');const time=document.createElement('time');const startedAt=timestampMillis(file.inicio);time.textContent=formatShortDateTime(file.inicio);if(startedAt!==null){time.dateTime=file.inicio;time.title=`${file.inicio_aproximado?'Horário aproximado · ':''}${new Date(startedAt).toLocaleString('pt-BR')}`;}else time.title='Horário de início indisponível';started.append(time);row.append(name,size,started);body.append(row);}
-      $(pageSelector).textContent=files.length?`Página ${page+1} de ${pages} · ${files.length.toLocaleString('pt-BR')} arquivos`:'0 arquivos';
+      if (!files.length) { const row=document.createElement('tr');const empty=document.createElement('td');empty.className='file-empty';empty.colSpan=3;empty.textContent=total?'Nenhum arquivo disponível nesta página.':'Nenhum arquivo nesta pasta.';row.append(empty);body.append(row); }
+      for(const file of files){const row=document.createElement('tr');const name=document.createElement('td');const link=document.createElement('a');link.href=file.url;link.target='_blank';link.rel='noopener';link.title=file.nome;link.textContent=file.nome.slice(folder.length+1);name.append(link);const size=document.createElement('td');size.textContent=`${(file.tamanho/1048576).toFixed(1)} MB`;const started=document.createElement('td');const time=document.createElement('time');const startedAt=timestampMillis(file.inicio);time.textContent=formatShortDateTime(file.inicio);if(startedAt!==null){time.dateTime=file.inicio;time.title=`${file.inicio_aproximado?'Horário aproximado · ':''}${new Date(startedAt).toLocaleString('pt-BR')}`;}else time.title='Horário de início indisponível';started.append(time);row.append(name,size,started);body.append(row);}
+      $(pageSelector).textContent=total?`Página ${page+1} de ${pages} · ${total.toLocaleString('pt-BR')} arquivos`:'0 arquivos';
       $(prevSelector).disabled=page<=0;$(nextSelector).disabled=page+1>=pages;
       $(selector).closest('.file-table-scroll').scrollTop=0;
     }
@@ -1085,14 +1165,14 @@
     $('#retry-all').addEventListener('click',event=>bulkJobAction('retry-all',event.currentTarget));
     $('#completed-prev').addEventListener('click',()=>loadCompletedJobs(completedPage-1));
     $('#completed-next').addEventListener('click',()=>loadCompletedJobs(completedPage+1));
-    $('#failed-prev').addEventListener('click',()=>{failedPage=Math.max(0,failedPage-1);refreshDownloads();});
-    $('#failed-next').addEventListener('click',()=>{failedPage++;refreshDownloads();});
+    $('#failed-prev').addEventListener('click',()=>{failedPage=Math.max(0,failedPage-1);void loadFailedJobs(true);});
+    $('#failed-next').addEventListener('click',()=>{failedPage++;void loadFailedJobs(true);});
     $('#jobs-prev').addEventListener('click',()=>{jobsPage=Math.max(0,jobsPage-1);refreshDownloads();});
     $('#jobs-next').addEventListener('click',()=>{jobsPage++;refreshDownloads();});
-    $('#movie-prev').addEventListener('click',()=>{filePages.movies=Math.max(0,filePages.movies-1);renderFilePage('movies');});
-    $('#movie-next').addEventListener('click',()=>{filePages.movies++;renderFilePage('movies');});
-    $('#series-prev').addEventListener('click',()=>{filePages.series=Math.max(0,filePages.series-1);renderFilePage('series');});
-    $('#series-next').addEventListener('click',()=>{filePages.series++;renderFilePage('series');});
+    $('#movie-prev').addEventListener('click',()=>{filePages.movies=Math.max(0,filePages.movies-1);void loadFiles(false,true);});
+    $('#movie-next').addEventListener('click',()=>{filePages.movies++;void loadFiles(false,true);});
+    $('#series-prev').addEventListener('click',()=>{filePages.series=Math.max(0,filePages.series-1);void loadFiles(false,true);});
+    $('#series-next').addEventListener('click',()=>{filePages.series++;void loadFiles(false,true);});
     $('#kind').addEventListener('change', () => { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();updateCatalogFilterControls();alphabetDirty=true;resetCatalog(); }); $('#more').addEventListener('click', loadPage);
     document.querySelectorAll('[data-en-kind]').forEach(button => button.addEventListener('click', () => {
       if (enKind === button.dataset.enKind) return;
