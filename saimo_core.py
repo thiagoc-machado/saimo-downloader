@@ -81,6 +81,17 @@ class DownloadControl:
                 raise DownloadResolveTimeout()
             self._resolve_deadline = None
 
+    def finish_resolving(self) -> None:
+        """Clear the resolution timeout while a resolved job waits for a download slot."""
+        with self._lock:
+            if self._cancelled:
+                raise DownloadCancelled()
+            if self._paused:
+                raise DownloadPaused()
+            if self._resolve_deadline is not None and time.monotonic() >= self._resolve_deadline:
+                raise DownloadResolveTimeout()
+            self._resolve_deadline = None
+
     def finish_download(self) -> None:
         """Clear the startup timeout when a downloader returns a completed file."""
         with self._lock:

@@ -26,6 +26,7 @@ SAIMO_DB=./data/catalog.db
 SAIMO_POSTERS=./static/posters
 SAIMO_QUALITY=1080
 SAIMO_PARALLEL=2
+SAIMO_RESOLVER_PARALLEL=5
 SAIMO_SEGMENTOS=8
 SAIMO_TOKEN=
 SAIMO_CATALOGO=https://filmes-saimo.pages.dev
@@ -139,7 +140,7 @@ docker compose down
 ## Notas
 
 - A primeira sincronização pode levar alguns minutos. Execute novamente para atualizar o catálogo.
-- `SAIMO_PARALLEL` controla quantos arquivos são baixados ao mesmo tempo; `SAIMO_SEGMENTOS` controla os segmentos de cada fonte HLS.
+- `SAIMO_RESOLVER_PARALLEL` controla quantas fontes são resolvidas simultaneamente (padrão 5); `SAIMO_PARALLEL` controla quantos arquivos são baixados ao mesmo tempo (padrão 2). `SAIMO_SEGMENTOS` controla os segmentos paralelos de cada fonte HLS.
 - Jobs enfileirados e pausados são persistidos no SQLite e retomados quando o servidor reinicia. Pausas preservam partes concluídas; downloads HTTP retomam do ponto salvo quando a fonte aceita requisições Range, e HLS reutiliza segmentos já baixados.
 - A busca usa o tokenizer trigram do FTS5 quando a versão de SQLite o oferece; em versões sem esse recurso, usa busca SQLite convencional.
 - Fontes DASH (`.mpd`) e playlists HLS criptografadas ou com mapas/faixas de bytes não são suportadas; a fila informa esse motivo no erro do job.

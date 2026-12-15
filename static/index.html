@@ -7,7 +7,7 @@
   <title>Saimo local</title>
   <style>
     :root{color-scheme:dark;--bg:#101318;--panel:#191e25;--panel2:#202731;--line:#303944;--text:#f4f6f8;--muted:#98a3af;--accent:#67e8d5;--danger:#ff8585}
-    .panel-loading{display:flex;align-items:center;justify-content:center;gap:9px;min-height:54px;padding:14px;color:var(--muted);font-size:12px}.loading-spinner{width:15px;height:15px;flex:none;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:loading-spin .75s linear infinite}@keyframes loading-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.loading-spinner{animation:none}}
+    .panel-loading{display:flex;align-items:center;justify-content:center;gap:9px;min-height:54px;padding:14px;color:var(--muted);font-size:12px}.panel-loading[hidden]{display:none}.loading-spinner{width:15px;height:15px;flex:none;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:loading-spin .75s linear infinite}@keyframes loading-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.loading-spinner{animation:none}}
     *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
     button,input,select{font:inherit} button{color:inherit;cursor:pointer} .top{position:sticky;top:0;z-index:5;background:#101318ed;border-bottom:1px solid var(--line);backdrop-filter:blur(12px)}
     .toolbar{max-width:1440px;margin:auto;padding:13px 22px;display:flex;align-items:center;gap:14px}.brand{font-size:17px;font-weight:750;letter-spacing:.02em;color:var(--accent);white-space:nowrap}
@@ -742,7 +742,7 @@
       const id=Number(job.id),bytes=Number(job.bytes_done)||0,pct=Number(job.pct)||0;
       const previous=progressSamples.get(id);let speed=0,pctRate=0;
       if(previous&&now>previous.time){const elapsed=(now-previous.time)/1000;speed=Math.max(0,(bytes-previous.bytes)/elapsed);pctRate=Math.max(0,(pct-previous.pct)/elapsed);}
-      const active=['resolvendo','baixando','pausando','cancelando'].includes(job.status);
+      const active=['resolvendo','aguardando_download','baixando','pausando','cancelando'].includes(job.status);
       if(active)progressSamples.set(id,{time:now,bytes,pct});else progressSamples.delete(id);
       let eta='—';
       if(job.status==='baixando'){
@@ -751,6 +751,7 @@
         else if(pctRate>0)eta=formatDuration(Math.max(0,100-pct)/pctRate);
         else eta='calculando…';
       }else if(job.status==='resolvendo')eta='resolvendo fonte…';
+      else if(job.status==='aguardando_download')eta='aguardando vaga…';
       else if(job.status==='fila')eta='aguardando';
       else if(job.status==='pausado'||job.status==='pausando')eta='pausado';
       else if(job.status==='concluido')eta='concluído';
@@ -760,7 +761,7 @@
       const count=(...statuses)=>statuses.reduce((sum,status)=>sum+(Number(counts[status])||0),0);
       const values=[
         ['Velocidade total',formatSpeed(totalSpeed)],
-        ['Ativos',count('resolvendo','baixando','pausando','cancelando')],
+        ['Ativos',count('resolvendo','aguardando_download','baixando','pausando','cancelando')],
         ['Na fila',count('fila')],
         ['Pausados',count('pausado')],
         ['Concluídos',count('concluido')],
@@ -1051,7 +1052,7 @@
         for (const job of jobData.jobs) {
           const card = document.createElement('div'); card.className='job';
           const top=document.createElement('div');top.className='job-top';const name=document.createElement('div');name.className='job-name';name.textContent=job.titulo;name.title=job.titulo;const status=document.createElement('div');status.className='job-status';
-          status.textContent=job.status;top.append(name,status);
+          status.textContent=job.status==='aguardando_download'?'Aguardando download':job.status;top.append(name,status);
           if(job.status==='cancelado'){
             card.append(top);
             const actions=document.createElement('div');actions.className='job-actions';
@@ -1065,7 +1066,7 @@
           const bar=document.createElement('div');bar.className='bar';const fill=document.createElement('i');if(unknownProgress)fill.classList.add('indeterminate');else fill.style.width=`${percent}%`;bar.append(fill);
           const details=document.createElement('div');details.className='job-metrics';
           const metricText=job.status==='baixando'?(metric.speed?formatSpeed(metric.speed):'calculando…'):'—';
-          const progressText=unknownProgress?`Transferido: ${formatBytes(bytesDone)}`:`${percent.toFixed(1)}% baixado`;
+          const progressText=job.status==='aguardando_download'?'Fonte resolvida; aguardando vaga':unknownProgress?`Transferido: ${formatBytes(bytesDone)}`:`${percent.toFixed(1)}% baixado`;
           if(job.status==='resolvendo'){
             const startedAt=timestampMillis(job.resolvendo_desde||job.criado);
             const resolving=document.createElement('span');resolving.textContent=`Resolvendo há ${startedAt===null?'—':formatElapsed((now-startedAt)/1000)}`;details.append(resolving);
@@ -1075,9 +1076,9 @@
           if(job.aviso){const warning=document.createElement('p');warning.className='notice';warning.textContent=job.aviso;card.append(warning);}
           const actions=document.createElement('div');actions.className='job-actions';
           const addAction=(label,action,danger=false)=>{const button=document.createElement('button');button.type='button';button.className=`job-action${danger?' danger':''}`;button.textContent=label;button.addEventListener('click',async()=>{button.disabled=true;try{await api(`/api/jobs/${job.id}/${action}`,{method:'POST'});await refreshDownloads();if(action==='retry')showToast('Nova tentativa adicionada à fila.');}catch(error){alert(error.message);button.disabled=false;}});actions.append(button);};
-          if(['fila','resolvendo','baixando'].includes(job.status)) addAction('Pausar','pause');
+          if(['fila','resolvendo','aguardando_download','baixando'].includes(job.status)) addAction('Pausar','pause');
           if(job.status==='pausado') addAction('Retomar','resume');
-          if(['fila','resolvendo','baixando','pausando','pausado','cancelando'].includes(job.status)) addAction('Cancelar e apagar dados','cancel',true);
+          if(['fila','resolvendo','aguardando_download','baixando','pausando','pausado','cancelando'].includes(job.status)) addAction('Cancelar e apagar dados','cancel',true);
           if(actions.childElementCount) card.append(actions);jobs.append(card);
         }
         jobsScroll.scrollTop=jobsScrollTop;

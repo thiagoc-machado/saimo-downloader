@@ -37,7 +37,8 @@ DB = Path(os.getenv("SAIMO_DB", "./data/catalog.db")).expanduser().resolve()
 TOKEN = os.getenv("SAIMO_TOKEN", "")
 TMDB_TOKEN = os.getenv("SAIMO_TMDB_TOKEN", "").strip()
 TMDB_API_KEY = os.getenv("SAIMO_TMDB_API_KEY", "").strip()
-PARALELO = max(1, min(8, int(os.getenv("SAIMO_PARALLEL", "2"))))
+PARALELO = max(1, min(8, int(os.getenv("SAIMO_PARALLEL", "3"))))
+RESOLVER_PARALLELO = max(1, min(10, int(os.getenv("SAIMO_RESOLVER_PARALLEL", "7"))))
 RESOLVER_TIMEOUT_SECONDS = 10 * 60
 MAX_RESOLVER_TIMEOUT_RETRIES = 3
 POSTERS = Path(os.getenv("SAIMO_POSTERS", "./static/posters")).expanduser().resolve()
@@ -47,6 +48,7 @@ POSTERS.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Saimo local", version="1.0.0")
 fila: queue.Queue = queue.Queue()
+fila_download: queue.Queue = queue.Queue(maxsize=RESOLVER_PARALLELO)
 SEARCH_FTS = False
 controles: dict[int, core.DownloadControl] = {}
 controle_lock = threading.Lock()
@@ -335,7 +337,7 @@ def preparar_armazenamento() -> None:
 
         pending = con.execute("SELECT id,titulo,status,task_json FROM jobs "
                               "WHERE hidden=0 AND status IN "
-                              "('fila','resolvendo','baixando','pausando','pausado','cancelando')").fetchall()
+                "('fila','resolvendo','aguardando_download','baixando','pausando','pausado','cancelando')").fetchall()
         for row in pending:
             try:
                 if row["status"] in ("pausado", "pausando"):
@@ -537,6 +539,7 @@ def _runtime_diagnostico() -> dict:
         "chromium_executavel": str(chromium_candidates[0]) if chromium_candidates else None,
         "config_download": {
             "workers_paralelos": PARALELO,
+            "workers_resolucao": RESOLVER_PARALLELO,
             "pt_timeout_segundos": core.TIMEOUT,
             "pt_tentativas": core.TENTATIVAS,
             "segmentos_paralelos": core.SEGMENTOS,
@@ -604,17 +607,23 @@ def _salvar_diagnostico_job(con: sqlite3.Connection, job_id: int, title: str,
     return json.dumps(report, ensure_ascii=False)
 
 
+def _liberar_controle(job_id: int, control: core.DownloadControl) -> None:
+    with controle_lock:
+        if controles.get(job_id) is control:
+            controles.pop(job_id, None)
+
+
 def worker() -> None:
+    """Resolve fontes e libera o worker para cuidar do próximo item da fila."""
     while True:
         job_id, title, sources, output_base = fila.get()
         with fila_lock:
             ids_enfileirados.discard(int(job_id))
         con = db()
-        progress_lock = threading.Lock()
         control = core.DownloadControl()
         phase = "inicializando"
         task_data = {}
-        attempts = []
+        handed_off = False
         try:
             with controle_lock:
                 controles[job_id] = control
@@ -623,8 +632,6 @@ def worker() -> None:
                                       (job_id,)).rowcount
                 con.commit()
             if not claimed:
-                with controle_lock:
-                    controles.pop(job_id, None)
                 continue
             task_row = con.execute("SELECT task_json FROM jobs WHERE id=?", (job_id,)).fetchone()
             try:
@@ -655,116 +662,21 @@ def worker() -> None:
                             (error_message, diagnostic, job_id))
                 con.commit()
                 continue
-
-            last_progress = {"time": 0.0, "units": -1.0}
-            download_started = {"value": False}
-
-            def progress(done: int, total: int, bytes_done: int | None = None,
-                         bytes_total: int | None = None) -> None:
-                started_now = False
-                if not download_started["value"]:
-                    has_progress = done > 0 or (bytes_done is not None and bytes_done > 0)
-                    if not has_progress:
-                        control.checkpoint()
-                        return
-                    control.confirm_download_started()
-                    download_started["value"] = True
-                    started_now = True
-                else:
-                    control.checkpoint()
-                percent = min(99.9, done / total * 100) if total else 0
-                with progress_lock:
-                    now = time.monotonic()
-                    final_update = total > 0 and done >= total
-                    if (not started_now and not final_update and
-                            done - last_progress["units"] < (1 << 20) and
-                            now - last_progress["time"] < 0.5):
-                        return
-                    if started_now:
-                        con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
-                                    "resolvendo_desde=NULL,aviso=NULL,resolver_timeouts=0 WHERE id=?",
-                                    (percent, done if bytes_done is None else bytes_done,
-                                     total if bytes_total is None else bytes_total, job_id))
-                    else:
-                        con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
-                                    "resolvendo_desde=NULL WHERE id=?",
-                                    (percent, done if bytes_done is None else bytes_done,
-                                     total if bytes_total is None else bytes_total, job_id))
-                    con.commit()
-                    last_progress["time"] = now
-                    last_progress["units"] = done
-
-            result = None
-            source_errors = []
-            if is_original:
-                phase = "baixando mídia"
-                for candidate_index, candidate in enumerate(resolved, start=1):
-                    control.checkpoint()
-                    candidate["quality"] = quality
-                    provider = candidate.get("provider") or "fonte"
-                    try:
-                        if candidate.get("audio_url") or candidate.get("provider") == "ytdlp":
-                            result = saimo_en.baixar_ytdlp(candidate, output_base, progress, control)
-                            if not result and not candidate.get("audio_url"):
-                                result = core.baixar([candidate], output_base, progress, control)
-                        else:
-                            result = core.baixar([candidate], output_base, progress, control)
-                        if result:
-                            attempts.append({"tentativa": candidate_index, "fonte": provider,
-                                             "fase": "download", "resultado": "concluído"})
-                            break
-                        failure = "falha no download; resolvedor não retornou arquivo"
-                        source_errors.append(f"{provider}: {failure}")
-                        attempts.append({"tentativa": candidate_index, "fonte": provider,
-                                         "fase": "download", "resultado": "falhou",
-                                         "erro": failure})
-                    except (core.DownloadPaused, core.DownloadCancelled, core.DownloadResolveTimeout):
-                        raise
-                    except Exception as exc:
-                        if not download_started["value"]:
-                            control.checkpoint()
-                        failure = _sanitizar_diagnostico_texto(exc, 1000)
-                        source_errors.append(f"{provider}: {failure[:100]}")
-                        attempts.append({"tentativa": candidate_index, "fonte": provider,
-                                         "fase": "download", "resultado": "falhou",
-                                         "tipo_erro": type(exc).__name__, "erro": failure})
-            else:
-                phase = "baixando mídia"
-                result = core.baixar(resolved, output_base, progress, control)
-
-            aviso = None
-            if result and is_original and task_data.get("legenda") and task_data.get("tmdb_id"):
-                phase = "buscando legenda"
-                try:
-                    legenda = saimo_en.buscar_legenda(
-                        int(task_data["tmdb_id"]), str(task_data.get("kind") or "movie"),
-                        int(task_data.get("season") or 0), int(task_data.get("episode") or 0))
-                    if legenda:
-                        Path(result).with_suffix(".srt").write_text(legenda, encoding="utf-8-sig")
-                    else:
-                        aviso = "Vídeo baixado sem legenda PT-BR: não encontrada ou API indisponível."
-                except Exception:
-                    aviso = "Vídeo baixado sem legenda PT-BR: não foi possível consultar a busca."
+            control.finish_resolving()
             with controle_lock:
-                if result:
-                    control.finish_download()
-                else:
-                    control.checkpoint()
-                if result:
-                    phase = "finalizando arquivo"
-                    relative = os.path.relpath(result, core.DESTINO)
-                    con.execute("UPDATE jobs SET status='concluido', pct=100, arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,"
-                                "concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,resolvendo_desde=NULL,resolver_timeouts=0 WHERE id=?",
-                                (relative, aviso, job_id))
-                else:
-                    error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
-                    diagnostic = _salvar_diagnostico_job(
-                        con, job_id, title, task_data, phase, error_message,
-                    attempts=attempts or _tentativas_do_erro(error_message, phase))
-                    con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
-                                "resolvendo_desde=NULL WHERE id=?",
-                                (_sanitizar_diagnostico_texto(error_message, 1000), diagnostic, job_id))
+                control.checkpoint()
+                con.execute("UPDATE jobs SET status='aguardando_download' WHERE id=? AND status='resolvendo'",
+                            (job_id,))
                 con.commit()
+            handoff_task = (job_id, title, resolved, output_base, control, task_data, is_original)
+            while True:
+                control.checkpoint()
+                try:
+                    fila_download.put(handoff_task, timeout=0.25)
+                    break
+                except queue.Full:
+                    continue
+            handed_off = True
         except core.DownloadResolveTimeout:
             requeue_task = None
             with controle_lock:
@@ -784,9 +696,8 @@ def worker() -> None:
                         con.execute("UPDATE jobs SET status='fila',resolver_timeouts=?,erro=NULL,diagnostico=NULL,"
                                     "erro_em=NULL,aviso=?,resolvendo_desde=NULL WHERE id=?",
                                     (timeout_count, notice, job_id))
-                        retry_sources = task_data.get("sources", sources)
-                        retry_output = task_data.get("output_base", output_base)
-                        requeue_task = (job_id, title, retry_sources, retry_output)
+                        requeue_task = (job_id, title, task_data.get("sources", sources),
+                                        task_data.get("output_base", output_base))
                     else:
                         error_message = ("A resolução ou o início do download excedeu 10 minutos após "
                                          f"{MAX_RESOLVER_TIMEOUT_RETRIES} reencaminhamentos automáticos.")
@@ -824,6 +735,203 @@ def worker() -> None:
                 error_message = _sanitizar_diagnostico_texto(str(exc)[:1000] or type(exc).__name__, 1000)
                 diagnostic = _salvar_diagnostico_job(
                     con, job_id, title, task_data, phase, error_message,
+                    attempts=_tentativas_do_erro(error_message, phase),
+                    exception_type=type(exc).__name__, traceback_text=traceback.format_exc())
+                con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,aviso=NULL,"
+                            "resolvendo_desde=NULL WHERE id=?",
+                            (error_message[:200], diagnostic, job_id))
+            con.commit()
+        finally:
+            if not handed_off:
+                _liberar_controle(job_id, control)
+            con.close()
+            fila.task_done()
+
+
+def download_worker() -> None:
+    """Baixa fontes já resolvidas sem ocupar os workers de resolução."""
+    while True:
+        job_id, title, resolved, output_base, control, task_data, is_original = fila_download.get()
+        con = db()
+        progress_lock = threading.Lock()
+        phase = "iniciando download"
+        attempts = []
+        download_started = {"value": False}
+        last_progress = {"time": 0.0, "units": -1.0}
+        source_errors = []
+        sources = task_data.get("sources", [])
+        requeue_task = None
+        try:
+            control.start_resolving(RESOLVER_TIMEOUT_SECONDS)
+            with controle_lock:
+                control.checkpoint()
+                row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or row["status"] != "aguardando_download":
+                    control.checkpoint()
+                    continue
+                con.execute("UPDATE jobs SET status='baixando',resolvendo_desde=NULL,aviso=NULL WHERE id=?",
+                            (job_id,))
+                con.commit()
+            phase = "baixando mídia"
+
+            def progress(done: int, total: int, bytes_done: int | None = None,
+                         bytes_total: int | None = None) -> None:
+                started_now = False
+                if not download_started["value"]:
+                    has_progress = done > 0 or (bytes_done is not None and bytes_done > 0)
+                    if not has_progress:
+                        control.checkpoint()
+                        return
+                    control.confirm_download_started()
+                    download_started["value"] = True
+                    started_now = True
+                else:
+                    control.checkpoint()
+                percent = min(99.9, done / total * 100) if total else 0
+                with progress_lock:
+                    now = time.monotonic()
+                    final_update = total > 0 and done >= total
+                    if (not started_now and not final_update and
+                            done - last_progress["units"] < (1 << 20) and
+                            now - last_progress["time"] < 0.5):
+                        return
+                    if started_now:
+                        con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
+                                    "resolvendo_desde=NULL,aviso=NULL,resolver_timeouts=0 WHERE id=?",
+                                    (percent, done if bytes_done is None else bytes_done,
+                                     total if bytes_total is None else bytes_total, job_id))
+                    else:
+                        con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
+                                    "resolvendo_desde=NULL WHERE id=?",
+                                    (percent, done if bytes_done is None else bytes_done,
+                                     total if bytes_total is None else bytes_total, job_id))
+                    con.commit()
+                    last_progress["time"] = now
+                    last_progress["units"] = done
+
+            result = None
+            if is_original:
+                quality = int(task_data.get("max_h") or 1080)
+                for candidate_index, candidate in enumerate(resolved, start=1):
+                    control.checkpoint()
+                    candidate["quality"] = quality
+                    provider = candidate.get("provider") or "fonte"
+                    try:
+                        if candidate.get("audio_url") or candidate.get("provider") == "ytdlp":
+                            result = saimo_en.baixar_ytdlp(candidate, output_base, progress, control)
+                            if not result and not candidate.get("audio_url"):
+                                result = core.baixar([candidate], output_base, progress, control)
+                        else:
+                            result = core.baixar([candidate], output_base, progress, control)
+                        if result:
+                            attempts.append({"tentativa": candidate_index, "fonte": provider,
+                                             "fase": "download", "resultado": "concluído"})
+                            break
+                        failure = "falha no download; resolvedor não retornou arquivo"
+                        source_errors.append(f"{provider}: {failure}")
+                        attempts.append({"tentativa": candidate_index, "fonte": provider,
+                                         "fase": "download", "resultado": "falhou", "erro": failure})
+                    except (core.DownloadPaused, core.DownloadCancelled, core.DownloadResolveTimeout):
+                        raise
+                    except Exception as exc:
+                        if not download_started["value"]:
+                            control.checkpoint()
+                        failure = _sanitizar_diagnostico_texto(exc, 1000)
+                        source_errors.append(f"{provider}: {failure[:100]}")
+                        attempts.append({"tentativa": candidate_index, "fonte": provider,
+                                         "fase": "download", "resultado": "falhou",
+                                         "tipo_erro": type(exc).__name__, "erro": failure})
+            else:
+                result = core.baixar(resolved, output_base, progress, control)
+
+            aviso = None
+            if result and is_original and task_data.get("legenda") and task_data.get("tmdb_id"):
+                phase = "buscando legenda"
+                try:
+                    legenda = saimo_en.buscar_legenda(
+                        int(task_data["tmdb_id"]), str(task_data.get("kind") or "movie"),
+                        int(task_data.get("season") or 0), int(task_data.get("episode") or 0))
+                    if legenda:
+                        Path(result).with_suffix(".srt").write_text(legenda, encoding="utf-8-sig")
+                    else:
+                        aviso = "Vídeo baixado sem legenda PT-BR: não encontrada ou API indisponível."
+                except Exception:
+                    aviso = "Vídeo baixado sem legenda PT-BR: não foi possível consultar a busca."
+            with controle_lock:
+                if result:
+                    control.finish_download()
+                else:
+                    control.checkpoint()
+                if result:
+                    phase = "finalizando arquivo"
+                    relative = os.path.relpath(result, core.DESTINO)
+                    con.execute("UPDATE jobs SET status='concluido',pct=100,arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,"
+                                "concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,resolvendo_desde=NULL,resolver_timeouts=0 WHERE id=?",
+                                (relative, aviso, job_id))
+                else:
+                    error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
+                    diagnostic = _salvar_diagnostico_job(
+                        con, job_id, title, task_data, phase, error_message,
+                        attempts=attempts or _tentativas_do_erro(error_message, phase))
+                    con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
+                                "resolvendo_desde=NULL WHERE id=?",
+                                (_sanitizar_diagnostico_texto(error_message, 1000), diagnostic, job_id))
+                con.commit()
+        except core.DownloadResolveTimeout:
+            with controle_lock:
+                row = con.execute("SELECT status,resolver_timeouts FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row and row["status"] == "cancelando":
+                    limpar_dados_job(output_base)
+                    con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,aviso=NULL,"
+                                "resolvendo_desde=NULL WHERE id=?", (job_id,))
+                elif row and row["status"] in ("pausando", "pausado"):
+                    con.execute("UPDATE jobs SET status='pausado',erro=NULL,aviso=NULL,resolvendo_desde=NULL WHERE id=?",
+                                (job_id,))
+                elif row and row["status"] in ("resolvendo", "aguardando_download", "baixando"):
+                    timeout_count = int(row["resolver_timeouts"] or 0) + 1
+                    if timeout_count <= MAX_RESOLVER_TIMEOUT_RETRIES:
+                        notice = (f"A resolução ou o início do download passou de 10 minutos; tentativa automática "
+                                  f"{timeout_count}/{MAX_RESOLVER_TIMEOUT_RETRIES} movida para o fim da fila.")
+                        con.execute("UPDATE jobs SET status='fila',resolver_timeouts=?,erro=NULL,diagnostico=NULL,"
+                                    "erro_em=NULL,aviso=?,resolvendo_desde=NULL WHERE id=?",
+                                    (timeout_count, notice, job_id))
+                        requeue_task = (job_id, title, task_data.get("sources", sources),
+                                        task_data.get("output_base", output_base))
+                    else:
+                        error_message = ("A resolução ou o início do download excedeu 10 minutos após "
+                                         f"{MAX_RESOLVER_TIMEOUT_RETRIES} reencaminhamentos automáticos.")
+                        diagnostic = _salvar_diagnostico_job(
+                            con, job_id, title, task_data, phase, error_message,
+                            attempts=[{"fase": phase, "erro": error_message}],
+                            exception_type=core.DownloadResolveTimeout.__name__)
+                        con.execute("UPDATE jobs SET status='erro',resolver_timeouts=?,erro=?,diagnostico=?,"
+                                    "erro_em=CURRENT_TIMESTAMP,aviso=NULL,resolvendo_desde=NULL WHERE id=?",
+                                    (timeout_count, error_message, diagnostic, job_id))
+                con.commit()
+        except core.DownloadPaused:
+            row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row and row["status"] == "cancelando":
+                limpar_dados_job(output_base)
+                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
+                            (job_id,))
+            else:
+                con.execute("UPDATE jobs SET status='pausado',erro=NULL,resolvendo_desde=NULL WHERE id=?", (job_id,))
+            con.commit()
+        except core.DownloadCancelled:
+            limpar_dados_job(output_base)
+            con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
+                        (job_id,))
+            con.commit()
+        except Exception as exc:
+            row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row and row["status"] == "cancelando":
+                limpar_dados_job(output_base)
+                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
+                            (job_id,))
+            else:
+                error_message = _sanitizar_diagnostico_texto(str(exc)[:1000] or type(exc).__name__, 1000)
+                diagnostic = _salvar_diagnostico_job(
+                    con, job_id, title, task_data, phase, error_message,
                     attempts=attempts or _tentativas_do_erro(error_message, phase),
                     exception_type=type(exc).__name__, traceback_text=traceback.format_exc())
                 con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,aviso=NULL,"
@@ -831,16 +939,18 @@ def worker() -> None:
                             (error_message[:200], diagnostic, job_id))
             con.commit()
         finally:
-            with controle_lock:
-                if controles.get(job_id) is control:
-                    controles.pop(job_id, None)
+            _liberar_controle(job_id, control)
             con.close()
-            fila.task_done()
+            fila_download.task_done()
+        if requeue_task:
+            enfileirar(requeue_task)
 
 
 preparar_armazenamento()
+for _ in range(RESOLVER_PARALLELO):
+    threading.Thread(target=worker, daemon=True, name="saimo-resolve-worker").start()
 for _ in range(PARALELO):
-    threading.Thread(target=worker, daemon=True, name="saimo-download-worker").start()
+    threading.Thread(target=download_worker, daemon=True, name="saimo-download-worker").start()
 
 
 @app.get("/api/catalog/letters")
@@ -921,7 +1031,7 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
                 f"SELECT id,tipo,{title_column} AS titulo,ano,{poster_column} AS poster,generos,eps,destaque,"
                 "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status='concluido') AS baixados,"
                 "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN "
-                "('resolvendo','baixando','pausando','cancelando')) AS downloads_ativos,"
+                "('resolvendo','aguardando_download','baixando','pausando','cancelando')) AS downloads_ativos,"
                 "(SELECT COUNT(*) FROM jobs j WHERE j.item_id=items.id AND j.status IN ('fila','pausado')) AS downloads_fila "
                 f"FROM items WHERE {where} "
                 f"ORDER BY {order_by} LIMIT ? OFFSET ?",
@@ -958,7 +1068,7 @@ def item_status(req: Request, ids: str = ""):
         rows = [dict(row) for row in con.execute(
             f"SELECT i.id,i.tipo,"
             "SUM(CASE WHEN j.status='concluido' THEN 1 ELSE 0 END) AS baixados,"
-            "SUM(CASE WHEN j.status IN ('resolvendo','baixando','pausando','cancelando') THEN 1 ELSE 0 END) AS downloads_ativos,"
+            "SUM(CASE WHEN j.status IN ('resolvendo','aguardando_download','baixando','pausando','cancelando') THEN 1 ELSE 0 END) AS downloads_ativos,"
             "SUM(CASE WHEN j.status IN ('fila','pausado') THEN 1 ELSE 0 END) AS downloads_fila "
             f"FROM items i LEFT JOIN jobs j ON j.item_id=i.id WHERE i.id IN ({placeholders}) GROUP BY i.id,i.tipo",
             item_ids)]
@@ -1100,7 +1210,7 @@ def catalog_novelties(req: Request, pagina: int = 0, limite: int = 60):
         additions = con.execute("""SELECT i.id,i.tipo,i.titulo,i.ano,i.poster,i.generos,i.eps,i.destaque,
             (SELECT COUNT(*) FROM jobs j WHERE j.item_id=i.id AND j.status='concluido') AS baixados,
             (SELECT COUNT(*) FROM jobs j WHERE j.item_id=i.id AND j.status IN
-              ('resolvendo','baixando','pausando','cancelando')) AS downloads_ativos,
+              ('resolvendo','aguardando_download','baixando','pausando','cancelando')) AS downloads_ativos,
             (SELECT COUNT(*) FROM jobs j WHERE j.item_id=i.id AND j.status IN ('fila','pausado')) AS downloads_fila,
             SUM(CASE WHEN c.tipo='episodio_adicionado' THEN 1 ELSE 0 END) AS novos_episodios,
             MAX(CASE WHEN c.tipo='adicionado' THEN 1 ELSE 0 END) AS titulo_novo
@@ -1379,13 +1489,13 @@ def jobs(req: Request, pagina: int = 0, limite: int = 25):
         pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
             "SELECT * FROM jobs WHERE hidden=0 AND status NOT IN ('concluido','erro') ORDER BY CASE status "
-            "WHEN 'baixando' THEN 0 WHEN 'resolvendo' THEN 1 WHEN 'pausando' THEN 2 "
-            "WHEN 'cancelando' THEN 3 WHEN 'fila' THEN 4 WHEN 'pausado' THEN 5 "
-            "WHEN 'cancelado' THEN 6 ELSE 7 END, "
+            "WHEN 'baixando' THEN 0 WHEN 'resolvendo' THEN 1 WHEN 'aguardando_download' THEN 2 "
+            "WHEN 'pausando' THEN 3 WHEN 'cancelando' THEN 4 WHEN 'fila' THEN 5 WHEN 'pausado' THEN 6 "
+            "WHEN 'cancelado' THEN 7 ELSE 8 END, "
             "id DESC LIMIT ? OFFSET ?", (limite, pagina * limite))]
         active_rows = [dict(row) for row in con.execute(
             "SELECT * FROM jobs WHERE hidden=0 AND status IN "
-            "('resolvendo','baixando','pausando','cancelando') ORDER BY id DESC")]
+            "('resolvendo','aguardando_download','baixando','pausando','cancelando') ORDER BY id DESC")]
         # O relatório completo só é carregado quando o usuário abre o modal;
         # a lista é consultada em intervalos curtos durante o progresso.
         for row in rows + active_rows:
@@ -1497,7 +1607,7 @@ def pause_all_jobs(req: Request):
     with controle_lock:
         with session() as con:
             rows = con.execute(
-                "SELECT id,status FROM jobs WHERE hidden=0 AND status IN ('fila','resolvendo','baixando')"
+                "SELECT id,status FROM jobs WHERE hidden=0 AND status IN ('fila','resolvendo','aguardando_download','baixando')"
             ).fetchall()
             for row in rows:
                 job_id, status = int(row["id"]), row["status"]
@@ -1666,7 +1776,7 @@ def pause_job(req: Request, job_id: int):
             if status == "fila":
                 con.execute("UPDATE jobs SET status='pausado' WHERE id=?", (job_id,))
                 return {"ok": True, "status": "pausado"}
-            if status not in ("resolvendo", "baixando"):
+            if status not in ("resolvendo", "aguardando_download", "baixando"):
                 raise HTTPException(409, "este download não pode ser pausado agora")
             control = controles.get(job_id)
             if control:
@@ -1766,7 +1876,7 @@ def cancel_job(req: Request, job_id: int):
                 output_base = json.loads(row["task_json"] or "")["output_base"]
             except (ValueError, TypeError, KeyError, json.JSONDecodeError):
                 raise HTTPException(409, "dados do download não permitem limpeza segura")
-            if row["status"] in ("resolvendo", "baixando", "pausando", "cancelando"):
+            if row["status"] in ("resolvendo", "aguardando_download", "baixando", "pausando", "cancelando"):
                 control = controles.get(job_id)
                 if control:
                     control.cancel()
@@ -1793,7 +1903,7 @@ def delete_job(req: Request, job_id: int):
             row = con.execute("SELECT status,task_json FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "job não encontrado")
-            if row["status"] in ("fila", "resolvendo", "baixando", "pausando", "pausado", "cancelando"):
+            if row["status"] in ("fila", "resolvendo", "aguardando_download", "baixando", "pausando", "pausado", "cancelando"):
                 raise HTTPException(409, "não é possível apagar um download em andamento")
             if row["status"] == "cancelado":
                 try:
@@ -1824,7 +1934,7 @@ async def clear_jobs(req: Request):
         raise HTTPException(400, "escopo inválido")
 
     temporary_paths = []
-    active_statuses = ("resolvendo", "baixando", "pausando", "cancelando")
+    active_statuses = ("resolvendo", "aguardando_download", "baixando", "pausando", "cancelando")
     with controle_lock:
         with session() as con:
             if scope == "completed":
