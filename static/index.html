@@ -170,7 +170,7 @@
     const catalogFilters = {actor:'', director:'', genre:'', year:'', overview:''};
     let noveltyPage = 0, noveltyTotalAdded = 0, noveltyTotalRemoved = 0, noveltyLoading = false;
     let syncStartedAt = 0, activeTab = 'catalog', lastSyncStatus = null;
-    let refreshingDownloads = false, jobsLoaded = false, lastFilesRefresh = 0, lastFilesAttempt = 0, filesRefreshing = false, filesRefreshPending = false, filesRefreshPendingReset = false, filesRefreshPendingPages = null, filesLoaded = false;
+    let refreshingDownloads = false, jobsLoaded = false, lastFilesAttempt = 0, filesRefreshing = false, filesRefreshPending = false, filesRefreshPendingReset = false, filesRefreshPendingPages = null, filesLoaded = false;
     let destinationLoaded = false, destinationRefreshing = false, lastDestinationAttempt = 0, storageLoaded = false, lastStorageRefresh = 0, lastStorageAttempt = 0, storageRefreshing = false;
     let completedPage = 0, completedTotal = -1, completedRefreshing = false, completedLoaded = false, lastCompletedAttempt = 0;
     let jobsPage = 0, jobsTotal = -1, failedPage = 0, failedTotal = -1, failedGroupCount = 0, failedRefreshing = false, failedLoaded = false, lastFailedAttempt = 0, failedRefreshPending = false, failedRefreshPendingPage = null;
@@ -847,7 +847,7 @@
       try {
         const params=new URLSearchParams({pagina_filmes:String(filePages.movies),pagina_series:String(filePages.series),limite:'25'});
         const data=await api(`/api/arquivos?${params}`);
-        renderFiles(data);filesLoaded=true;lastFilesRefresh=Date.now();
+        renderFiles(data);filesLoaded=true;
       } catch(error) {
         if(!filesLoaded){setPanelError($('#movie-files'),`Não foi possível carregar filmes: ${error.message}`,true);setPanelError($('#series-files'),`Não foi possível carregar séries: ${error.message}`,true);$('#movie-page').textContent='Erro ao carregar';$('#series-page').textContent='Erro ao carregar';}
         else {filePages={...fileDisplayedPages};renderFilePage('movies');renderFilePage('series');}
@@ -1083,7 +1083,7 @@
         }
         jobsScroll.scrollTop=jobsScrollTop;
         if(!destinationLoaded&&now-lastDestinationAttempt>=30000)void loadDestination();
-        const filesDue=!filesLoaded?now-lastFilesAttempt>=15000:newCompletion||now-lastFilesRefresh>=30000;
+        const filesDue=!filesLoaded?now-lastFilesAttempt>=15000:newCompletion;
         if(filesDue)void loadFiles(newCompletion,newCompletion);
         if(!failedLoaded||failedCountChanged||now-lastFailedAttempt>=30000)void loadFailedJobs(failedCountChanged);
         const completedDue=(!completedLoaded&&now-lastCompletedAttempt>=15000)||(completedLoaded&&completedCount!==completedTotal)||now-lastCompletedAttempt>=30000;
@@ -1143,7 +1143,7 @@
       const files=fileEntries[folder]||[],pages=filePageCounts[folder]||0,total=fileTotals[folder]||0;
       const page=filePages[folder],body=$(selector);body.replaceChildren();
       if (!files.length) { const row=document.createElement('tr');const empty=document.createElement('td');empty.className='file-empty';empty.colSpan=3;empty.textContent=total?'Nenhum arquivo disponível nesta página.':'Nenhum arquivo nesta pasta.';row.append(empty);body.append(row); }
-      for(const file of files){const row=document.createElement('tr');const name=document.createElement('td');const link=document.createElement('a');link.href=file.url;link.target='_blank';link.rel='noopener';link.title=file.nome;link.textContent=file.nome.slice(folder.length+1);name.append(link);const size=document.createElement('td');size.textContent=`${(file.tamanho/1048576).toFixed(1)} MB`;const started=document.createElement('td');const time=document.createElement('time');const startedAt=timestampMillis(file.inicio);time.textContent=formatShortDateTime(file.inicio);if(startedAt!==null){time.dateTime=file.inicio;time.title=`${file.inicio_aproximado?'Horário aproximado · ':''}${new Date(startedAt).toLocaleString('pt-BR')}`;}else time.title='Horário de início indisponível';started.append(time);row.append(name,size,started);body.append(row);}
+      for(const file of files){const row=document.createElement('tr');const name=document.createElement('td');const link=document.createElement('a');link.href=file.url;link.target='_blank';link.rel='noopener';link.title=file.nome;link.textContent=file.nome.slice(folder.length+1);name.append(link);const size=document.createElement('td');size.textContent=Number(file.tamanho)>0?`${(file.tamanho/1048576).toFixed(1)} MB`:'—';const started=document.createElement('td');const time=document.createElement('time');const startedAt=timestampMillis(file.inicio);time.textContent=formatShortDateTime(file.inicio);if(startedAt!==null){time.dateTime=file.inicio;time.title=`${file.inicio_aproximado?'Horário aproximado · ':''}${new Date(startedAt).toLocaleString('pt-BR')}`;}else time.title='Horário de início indisponível';started.append(time);row.append(name,size,started);body.append(row);}
       $(pageSelector).textContent=total?`Página ${page+1} de ${pages} · ${total.toLocaleString('pt-BR')} arquivos`:'0 arquivos';
       $(prevSelector).disabled=page<=0;$(nextSelector).disabled=page+1>=pages;
       $(selector).closest('.file-table-scroll').scrollTop=0;

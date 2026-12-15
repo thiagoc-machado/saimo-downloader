@@ -20,7 +20,7 @@ import traceback
 import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -857,17 +857,26 @@ def download_worker() -> None:
                         aviso = "Vídeo baixado sem legenda PT-BR: não encontrada ou API indisponível."
                 except Exception:
                     aviso = "Vídeo baixado sem legenda PT-BR: não foi possível consultar a busca."
+            relative = None
+            file_size = None
+            if result:
+                phase = "finalizando arquivo"
+                relative = os.path.relpath(result, core.DESTINO)
+                # Guarda o tamanho uma vez; a listagem consulta o banco sem varrer o disco.
+                try:
+                    file_size = Path(result).stat().st_size
+                except OSError:
+                    pass
             with controle_lock:
                 if result:
                     control.finish_download()
                 else:
                     control.checkpoint()
                 if result:
-                    phase = "finalizando arquivo"
-                    relative = os.path.relpath(result, core.DESTINO)
                     con.execute("UPDATE jobs SET status='concluido',pct=100,arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,"
-                                "concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,resolvendo_desde=NULL,resolver_timeouts=0 WHERE id=?",
-                                (relative, aviso, job_id))
+                                "bytes_done=COALESCE(?,bytes_done),concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,"
+                                "resolvendo_desde=NULL,resolver_timeouts=0 WHERE id=?",
+                                (relative, aviso, file_size, job_id))
                 else:
                     error_message = "; ".join(source_errors[-3:]) or "todas as fontes falharam"
                     diagnostic = _salvar_diagnostico_job(
@@ -1975,7 +1984,6 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
           limite: int = 25):
     checar(req)
     limite = max(1, min(100, limite))
-    root = Path(core.DESTINO).resolve()
     pages = {
         "movies": max(0, pagina_filmes),
         "series": max(0, pagina_series),
@@ -1998,27 +2006,26 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
                 " WHERE status='concluido' AND arquivo GLOB ?"
                 " AND arquivo IS NOT NULL AND arquivo!=''"
                 " GROUP BY arquivo"
-                ") SELECT j.arquivo,j.iniciado_em,j.criado"
+                ") SELECT j.arquivo,j.iniciado_em,j.criado,"
+                "COALESCE(NULLIF(j.bytes_done,0),NULLIF(j.bytes_total,0),0) AS tamanho"
                 " FROM latest l JOIN jobs j ON j.id=l.id"
                 " ORDER BY COALESCE(j.concluido_em,j.criado) DESC,j.id DESC"
                 " LIMIT ? OFFSET ?",
                 (path_pattern, limite, page * limite)).fetchall()
             entries = []
             for row in rows:
-                relative = os.path.normpath(row["arquivo"])
-                path = (root / relative).resolve()
-                try:
-                    path.relative_to(root)
-                    stats = path.stat()
-                except (OSError, ValueError):
+                # Validação lexical evita acesso ao sistema de arquivos durante a listagem.
+                relative = PurePosixPath(row["arquivo"])
+                if (relative.is_absolute() or ".." in relative.parts or
+                        not relative.parts or relative.parts[0] != folder):
                     continue
-                if path.suffix.lower() not in (".mp4", ".mkv") or not path.is_file():
+                if relative.suffix.lower() not in (".mp4", ".mkv"):
                     continue
-                entries.append({"nome": relative, "tamanho": stats.st_size,
-                                "modificado": stats.st_mtime,
+                relative_name = relative.as_posix()
+                entries.append({"nome": relative_name, "tamanho": int(row["tamanho"] or 0),
                                 "inicio": row["iniciado_em"] or row["criado"],
                                 "inicio_aproximado": not bool(row["iniciado_em"]),
-                                "url": ticket_media(relative)})
+                                "url": ticket_media(relative_name)})
             result[folder] = {"arquivos": entries, "total": total,
                               "pagina": page, "paginas": page_count}
     return result
