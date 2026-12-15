@@ -1983,10 +1983,11 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
     result = {}
     with session() as con:
         for folder in ("movies", "series"):
-            path_pattern = f"{folder}/%"
+            path_pattern = f"{folder}/*"
             total = con.execute(
                 "SELECT COUNT(DISTINCT arquivo) FROM jobs "
-                "WHERE status='concluido' AND arquivo LIKE ? AND arquivo!=''",
+                "WHERE status='concluido' AND arquivo GLOB ? "
+                "AND arquivo IS NOT NULL AND arquivo!=''",
                 (path_pattern,)).fetchone()[0]
             total = int(total or 0)
             page_count = (total + limite - 1) // limite
@@ -1994,7 +1995,8 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
             rows = con.execute(
                 "WITH latest AS ("
                 " SELECT arquivo,MAX(id) AS id FROM jobs"
-                " WHERE status='concluido' AND arquivo LIKE ? AND arquivo!=''"
+                " WHERE status='concluido' AND arquivo GLOB ?"
+                " AND arquivo IS NOT NULL AND arquivo!=''"
                 " GROUP BY arquivo"
                 ") SELECT j.arquivo,j.iniciado_em,j.criado"
                 " FROM latest l JOIN jobs j ON j.id=l.id"
