@@ -89,7 +89,7 @@
         <div class="completed-pager"><button id="completed-prev" class="list-action" type="button">Anterior</button><span id="completed-page" class="subtle">Carregando…</span><button id="completed-next" class="list-action" type="button">Próxima</button></div>
       </section>
       <div id="download-summary" class="download-summary" aria-live="polite"></div>
-      <section class="storage-panel" aria-labelledby="storage-heading">
+      <section id="storage-panel" class="storage-panel" aria-labelledby="storage-heading" aria-busy="false">
         <h3 id="storage-heading" class="storage-heading">Armazenamento do disco de downloads</h3>
         <div id="storage-loading" class="panel-loading" role="status" hidden><span class="loading-spinner" aria-hidden="true"></span><span>Carregando armazenamento…</span></div>
         <div class="storage-values"><span>Total: <strong id="storage-total">—</strong></span><span>Usado: <strong id="storage-used">—</strong></span><span>Livre: <strong id="storage-free">—</strong></span><span id="storage-percent">—</span></div>
@@ -858,8 +858,10 @@
     async function loadStorage() {
       if(storageRefreshing)return;
       storageRefreshing=true;lastStorageAttempt=Date.now();
-      if(!storageLoaded){const loading=$('#storage-loading');loading.replaceChildren(panelStateNode('Carregando armazenamento…',true));loading.hidden=false;$('#storage-panel').setAttribute('aria-busy','true');}
-      try { renderStorage(await api('/api/storage'));lastStorageRefresh=Date.now(); }
+      try {
+        if(!storageLoaded){const loading=$('#storage-loading');loading.replaceChildren(panelStateNode('Carregando armazenamento…',true));loading.hidden=false;$('#storage-panel').setAttribute('aria-busy','true');}
+        renderStorage(await api('/api/storage'));lastStorageRefresh=Date.now();
+      }
       catch(error) {
         if(!storageLoaded){const loading=$('#storage-loading');loading.replaceChildren(panelStateNode(`Não foi possível carregar armazenamento: ${error.message}`));loading.hidden=false;$('#storage-panel').setAttribute('aria-busy','false');}
       } finally { storageRefreshing=false; }

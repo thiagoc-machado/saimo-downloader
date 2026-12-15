@@ -104,10 +104,11 @@ def _ja_proxied(url: str) -> bool:
 def _get(url: str, referer: str | None = None, **kw) -> requests.Response:
     headers = {"User-Agent": UA, "Accept": "*/*"}
     headers.update(kw.pop("headers", {}) or {})
+    tentativas = max(1, int(kw.pop("attempts", 2)))
     if referer:
         headers["Referer"] = referer
     last = None
-    for tentativa in range(2):
+    for tentativa in range(tentativas):
         try:
             r = requests.get(url, headers=headers, timeout=TIMEOUT, **kw)
             if r.status_code < 500:
@@ -115,7 +116,8 @@ def _get(url: str, referer: str | None = None, **kw) -> requests.Response:
             last = ResolveError("http_5xx", str(r.status_code))
         except requests.RequestException as exc:
             last = ResolveError("rede", type(exc).__name__)
-        time.sleep(0.6 * (tentativa + 1))
+        if tentativa + 1 < tentativas:
+            time.sleep(0.6 * (tentativa + 1))
     raise last or ResolveError("rede")
 
 
@@ -447,7 +449,7 @@ def _resolver_playlist(pagina_url: str, control) -> dict | None:
         _abrir(pagina, pagina_url)
         quadro = None
         master = None
-        for _ in range(40):
+        for _ in range(20):
             control.checkpoint()
             for candidato in pagina.frames:
                 if "/embed/" not in (candidato.url or ""):
@@ -461,7 +463,7 @@ def _resolver_playlist(pagina_url: str, control) -> dict | None:
                     break
             if quadro is not None:
                 break
-            pagina.wait_for_timeout(700)
+            pagina.wait_for_timeout(500)
         if quadro is None or master is None:
             return None
 
@@ -542,6 +544,20 @@ def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
     embed = urljoin("https://vixsrc.to/", str(bruto))
     token = urlparse(embed).query
 
+    # Prefer the inexpensive HTTP path when the embed exposes its playlists
+    # directly. Opening a browser first can spend tens of seconds waiting for
+    # the iframe and playback requests before trying this same endpoint.
+    control.checkpoint()
+    try:
+        pagina = _get(embed, "https://vixsrc.to/", timeout=(3, 5), attempts=1)
+    except ResolveError:
+        pagina = None
+    if pagina is not None and pagina.status_code == 200:
+        alternativas = [_com_token(url, token) for url in _playlists(pagina.text, embed)]
+        if alternativas:
+            cab = _cabecalho_midia(embed, "https://vixsrc.to")
+            return [_norm(url, dict(cab), 1080, "vixsrc") for url in alternativas[:3]]
+
     control.checkpoint()
     try:
         achado = _resolver_playlist(_pagina_do_episodio(kind, tmdb, temporada, episodio), control)
@@ -553,11 +569,6 @@ def _vixsrc(src: dict, control, offset: int = 0) -> list[dict]:
     if achado:
         return [achado]
 
-    control.checkpoint()
-    try:
-        pagina = _get(embed, "https://vixsrc.to/")
-    except ResolveError:
-        pagina = None
     if pagina is None or pagina.status_code != 200:
         raise ResolveError("vixsrc_embed", str(getattr(pagina, "status_code", 0)))
     alternativas = [_com_token(url, token) for url in _playlists(pagina.text, embed)]
