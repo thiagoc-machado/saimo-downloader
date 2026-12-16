@@ -40,6 +40,7 @@ TMDB_API_KEY = os.getenv("SAIMO_TMDB_API_KEY", "").strip()
 PARALELO = max(1, min(8, int(os.getenv("SAIMO_PARALLEL", "3"))))
 RESOLVER_PARALLELO = max(1, min(10, int(os.getenv("SAIMO_RESOLVER_PARALLEL", "7"))))
 RESOLVER_TIMEOUT_SECONDS = 10 * 60
+DOWNLOAD_TIMEOUT_SECONDS = 15 * 60
 MAX_RESOLVER_TIMEOUT_RETRIES = 3
 POSTERS = Path(os.getenv("SAIMO_POSTERS", "./static/posters")).expanduser().resolve()
 DB.parent.mkdir(parents=True, exist_ok=True)
@@ -540,6 +541,7 @@ def _runtime_diagnostico() -> dict:
         "config_download": {
             "workers_paralelos": PARALELO,
             "workers_resolucao": RESOLVER_PARALLELO,
+            "download_timeout_segundos": DOWNLOAD_TIMEOUT_SECONDS,
             "pt_timeout_segundos": core.TIMEOUT,
             "pt_tentativas": core.TENTATIVAS,
             "segmentos_paralelos": core.SEGMENTOS,
@@ -772,6 +774,7 @@ def download_worker() -> None:
                 con.execute("UPDATE jobs SET status='baixando',resolvendo_desde=NULL,aviso=NULL WHERE id=?",
                             (job_id,))
                 con.commit()
+                control.start_download(DOWNLOAD_TIMEOUT_SECONDS)
             phase = "baixando mídia"
 
             def progress(done: int, total: int, bytes_done: int | None = None,
@@ -844,6 +847,8 @@ def download_worker() -> None:
             else:
                 result = core.baixar(resolved, output_base, progress, control)
 
+            # O limite cobre apenas a tentativa de obter a mídia, não a busca de legenda.
+            control.finish_download()
             aviso = None
             if result and is_original and task_data.get("legenda") and task_data.get("tmdb_id"):
                 phase = "buscando legenda"
@@ -868,10 +873,7 @@ def download_worker() -> None:
                 except OSError:
                     pass
             with controle_lock:
-                if result:
-                    control.finish_download()
-                else:
-                    control.checkpoint()
+                control.checkpoint()
                 if result:
                     con.execute("UPDATE jobs SET status='concluido',pct=100,arquivo=?,aviso=?,erro=NULL,diagnostico=NULL,"
                                 "bytes_done=COALESCE(?,bytes_done),concluido_em=CURRENT_TIMESTAMP,erro_em=NULL,"
@@ -885,6 +887,24 @@ def download_worker() -> None:
                     con.execute("UPDATE jobs SET status='erro',erro=?,diagnostico=?,erro_em=CURRENT_TIMESTAMP,"
                                 "resolvendo_desde=NULL WHERE id=?",
                                 (_sanitizar_diagnostico_texto(error_message, 1000), diagnostic, job_id))
+                con.commit()
+        except core.DownloadAttemptTimeout:
+            with controle_lock:
+                row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row and row["status"] == "cancelando":
+                    limpar_dados_job(output_base)
+                    con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,aviso=NULL,"
+                                "resolvendo_desde=NULL WHERE id=?", (job_id,))
+                elif row and row["status"] in ("pausando", "pausado"):
+                    con.execute("UPDATE jobs SET status='pausado',erro=NULL,aviso=NULL,resolvendo_desde=NULL "
+                                "WHERE id=?", (job_id,))
+                elif row and row["status"] in ("resolvendo", "aguardando_download", "baixando"):
+                    notice = ("O download passou de 15 minutos; o progresso parcial foi preservado quando "
+                              "possível e o job voltou para o fim da fila.")
+                    con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL,erro_em=NULL,aviso=?,"
+                                "resolvendo_desde=NULL WHERE id=?", (notice, job_id))
+                    requeue_task = (job_id, title, task_data.get("sources", sources),
+                                    task_data.get("output_base", output_base))
                 con.commit()
         except core.DownloadResolveTimeout:
             with controle_lock:

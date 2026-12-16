@@ -46,12 +46,17 @@ class DownloadResolveTimeout(Exception):
     """Sinaliza que a resolução de fontes passou do limite de tempo."""
 
 
+class DownloadAttemptTimeout(DownloadResolveTimeout):
+    """Sinaliza que uma tentativa de download ultrapassou seu limite."""
+
+
 class DownloadControl:
     def __init__(self):
         self._lock = threading.Lock()
         self._paused = False
         self._cancelled = False
         self._resolve_deadline: float | None = None
+        self._download_deadline: float | None = None
 
     def pause(self) -> None:
         with self._lock:
@@ -79,7 +84,19 @@ class DownloadControl:
                 raise DownloadPaused()
             if self._resolve_deadline is not None and time.monotonic() >= self._resolve_deadline:
                 raise DownloadResolveTimeout()
+            if self._download_deadline is not None and time.monotonic() >= self._download_deadline:
+                raise DownloadAttemptTimeout()
             self._resolve_deadline = None
+
+    def start_download(self, timeout_seconds: float) -> None:
+        """Start the bounded download attempt after a worker claims its slot."""
+        with self._lock:
+            if self._cancelled:
+                raise DownloadCancelled()
+            if self._paused:
+                raise DownloadPaused()
+            self._resolve_deadline = None
+            self._download_deadline = time.monotonic() + max(0, timeout_seconds)
 
     def finish_resolving(self) -> None:
         """Clear the resolution timeout while a resolved job waits for a download slot."""
@@ -93,13 +110,16 @@ class DownloadControl:
             self._resolve_deadline = None
 
     def finish_download(self) -> None:
-        """Clear the startup timeout when a downloader returns a completed file."""
+        """Check the attempt limit and clear its deadline when downloading ends."""
         with self._lock:
             if self._cancelled:
                 raise DownloadCancelled()
             if self._paused:
                 raise DownloadPaused()
+            if self._download_deadline is not None and time.monotonic() >= self._download_deadline:
+                raise DownloadAttemptTimeout()
             self._resolve_deadline = None
+            self._download_deadline = None
 
     def checkpoint(self) -> None:
         with self._lock:
@@ -109,6 +129,8 @@ class DownloadControl:
                 raise DownloadPaused()
             if self._resolve_deadline is not None and time.monotonic() >= self._resolve_deadline:
                 raise DownloadResolveTimeout()
+            if self._download_deadline is not None and time.monotonic() >= self._download_deadline:
+                raise DownloadAttemptTimeout()
 
 
 def session() -> requests.Session:

@@ -141,7 +141,7 @@ docker compose down
 
 - A primeira sincronização pode levar alguns minutos. Execute novamente para atualizar o catálogo.
 - `SAIMO_RESOLVER_PARALLEL` controla quantas fontes são resolvidas simultaneamente (padrão 5); `SAIMO_PARALLEL` controla quantos arquivos são baixados ao mesmo tempo (padrão 2). `SAIMO_SEGMENTOS` controla os segmentos paralelos de cada fonte HLS.
-- Jobs enfileirados e pausados são persistidos no SQLite e retomados quando o servidor reinicia. Pausas preservam partes concluídas; downloads HTTP retomam do ponto salvo quando a fonte aceita requisições Range, e HLS reutiliza segmentos já baixados.
+- Jobs enfileirados e pausados são persistidos no SQLite e retomados quando o servidor reinicia. Pausas preservam partes concluídas; downloads HTTP retomam do ponto salvo quando a fonte aceita requisições Range, e HLS reutiliza segmentos já baixados. Cada tentativa de download tem limite de 15 minutos; ao atingir o prazo, o job volta ao fim da fila para liberar a vaga, mantendo o progresso parcial quando a fonte permite retomada.
 - A busca usa o tokenizer trigram do FTS5 quando a versão de SQLite o oferece; em versões sem esse recurso, usa busca SQLite convencional.
 - Fontes DASH (`.mpd`) e playlists HLS criptografadas ou com mapas/faixas de bytes não são suportadas; a fila informa esse motivo no erro do job.
 - `SAIMO_TOKEN` protege a API e os arquivos servidos por `/media`. Deixe o servidor acessível apenas a pessoas de confiança.
