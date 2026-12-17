@@ -845,6 +845,7 @@ def _main_impl(args=None, progress_callback=None, cancel_event=None) -> None:
 
 
 def main(args=None, progress_callback=None, cancel_event=None) -> None:
+    global _feed_cache, _progress_callback, _cancel_event
     DB.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(str(DB) + ".sync.lock")
     lock_handle = lock_path.open("a+")
@@ -872,6 +873,10 @@ def main(args=None, progress_callback=None, cancel_event=None) -> None:
                 pass
         raise
     finally:
+        if lock_acquired:
+            _feed_cache.clear()
+            _progress_callback = None
+            _cancel_event = None
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
         finally:

@@ -10,6 +10,7 @@ vídeo + áudio separados; o download muxa os dois com ffmpeg.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -19,12 +20,14 @@ import sys
 import threading
 import time
 import zipfile
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 import saimo_core as core
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -110,14 +113,14 @@ def _get(url: str, referer: str | None = None, **kw) -> requests.Response:
     last = None
     for tentativa in range(tentativas):
         try:
-            r = requests.get(url, headers=headers, timeout=TIMEOUT, **kw)
+            r = _session().get(url, headers=headers, timeout=TIMEOUT, **kw)
             if r.status_code < 500:
                 return r
             last = ResolveError("http_5xx", str(r.status_code))
         except requests.RequestException as exc:
             last = ResolveError("rede", type(exc).__name__)
         if tentativa + 1 < tentativas:
-            time.sleep(0.6 * (tentativa + 1))
+            time.sleep(min(5.0, 0.6 * (2 ** tentativa)))
     raise last or ResolveError("rede")
 
 
@@ -219,7 +222,9 @@ ORIGENS = {"vidsrc": "https://vidsrc.sh", "vidlink": "https://vidlink.pro",
 _tls = threading.local()
 _lock_captura = threading.Lock()
 _ultimo_captura = 0.0
-_cache_info: dict[tuple, tuple[float, bool | None]] = {}
+_cache_info: OrderedDict[tuple, tuple[float, bool | None]] = OrderedDict()
+_cache_info_lock = threading.Lock()
+_CACHE_INFO_LIMIT = 2048
 
 
 def _vaga_captura() -> None:
@@ -239,6 +244,35 @@ def _reset_browser() -> None:
     except Exception:
         pass
     _tls.browser = None
+
+
+def _session() -> requests.Session:
+    value = getattr(_tls, "session", None)
+    if value is None:
+        value = requests.Session()
+        value.headers.update({"User-Agent": UA, "Accept": "*/*"})
+        value.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=4, pool_block=True))
+        value.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4, pool_block=True))
+        _tls.session = value
+    return value
+
+
+def close_thread_resources() -> None:
+    _reset_browser()
+    playwright = getattr(_tls, "playwright", None)
+    try:
+        if playwright is not None:
+            playwright.stop()
+    except Exception:
+        pass
+    _tls.playwright = None
+    value = getattr(_tls, "session", None)
+    if value is not None:
+        try:
+            value.close()
+        except Exception:
+            pass
+        _tls.session = None
 
 
 def _obter_browser():
@@ -279,7 +313,7 @@ def _abrir(pagina, url: str):
             if any(str(codigo) in texto for codigo in RE_HOTLINK):
                 if tentativa >= TENTATIVAS_429:
                     raise ResolveError("capture_http_429")
-                time.sleep(6 * tentativa)
+                time.sleep(min(24, 6 * (2 ** (tentativa - 1))))
                 continue
             if "imeout" in texto:
                 raise ResolveError("capture_timeout")
@@ -287,7 +321,7 @@ def _abrir(pagina, url: str):
         if resposta is not None and resposta.status in RE_HOTLINK:
             if tentativa >= TENTATIVAS_429:
                 raise ResolveError("capture_http_429")
-            time.sleep(6 * tentativa)
+            time.sleep(min(24, 6 * (2 ** (tentativa - 1))))
             continue
         return resposta
     raise ResolveError("capture_http_429")
@@ -296,21 +330,29 @@ def _abrir(pagina, url: str):
 def _info_ok(kind: str, tmdb: int, temporada: int = 0, episodio: int = 0) -> bool | None:
     chave = (kind, int(tmdb), int(temporada), int(episodio))
     agora = time.monotonic()
-    guardado = _cache_info.get(chave)
-    if guardado and agora - guardado[0] < 3600:
-        return guardado[1]
+    with _cache_info_lock:
+        guardado = _cache_info.get(chave)
+        if guardado and agora - guardado[0] < 3600:
+            _cache_info.move_to_end(chave)
+            return guardado[1]
+        if guardado:
+            _cache_info.pop(chave, None)
     rota = (f"https://vidsrc.sh/info/tv/{tmdb}/{temporada}/{episodio}.json"
             if kind == "tv" else f"https://vidsrc.sh/info/movie/{tmdb}.json")
     resultado: bool | None = None
     try:
-        r = requests.get(rota, headers={"User-Agent": UA}, timeout=TIMEOUT)
+        r = _session().get(rota, headers={"User-Agent": UA}, timeout=TIMEOUT)
         if r.status_code == 200:
             resultado = True
         elif r.status_code == 404:
             resultado = False
     except requests.RequestException:
         resultado = None
-    _cache_info[chave] = (agora, resultado)
+    with _cache_info_lock:
+        _cache_info[chave] = (agora, resultado)
+        _cache_info.move_to_end(chave)
+        while len(_cache_info) > _CACHE_INFO_LIMIT:
+            _cache_info.popitem(last=False)
     return resultado
 
 
@@ -386,7 +428,7 @@ def _validar(cand: dict) -> bool:
     headers = dict(cand.get("headers") or {})
     headers["Range"] = "bytes=0-0"
     try:
-        resposta = requests.get(cand["url"], headers=headers, stream=True,
+        resposta = _session().get(cand["url"], headers=headers, stream=True,
                                 timeout=TIMEOUT, allow_redirects=True)
     except requests.RequestException:
         return False
@@ -607,7 +649,7 @@ def _vidlink_api(src: dict, control, offset: int = 0) -> list[dict]:
     for url in _vidlink_urls(kind, tmdb, temporada, episodio):
         control.checkpoint()
         try:
-            r = requests.get(url, headers=cab, timeout=TIMEOUT)
+            r = _session().get(url, headers=cab, timeout=TIMEOUT)
         except requests.RequestException as exc:
             ultimo = type(exc).__name__
             continue
@@ -1015,7 +1057,8 @@ def _baixar_requests(cand: dict, temporary: Path, progress, control) -> bool:
     for tentativa in range(1, 3):
         control.checkpoint()
         try:
-            with requests.get(cand["url"], headers=cab, stream=True, timeout=TIMEOUT,
+            core._check_free_space(str(temporary))
+            with _session().get(cand["url"], headers=cab, stream=True, timeout=TIMEOUT,
                               allow_redirects=True) as resposta:
                 if resposta.status_code in (403, 429):
                     if tentativa < 2:
@@ -1025,16 +1068,28 @@ def _baixar_requests(cand: dict, temporary: Path, progress, control) -> bool:
                 if resposta.status_code not in (200, 206):
                     return False
                 total = int(resposta.headers.get("content-length") or 0)
+                if total:
+                    core._check_free_space(str(temporary), total)
                 feito = 0
+                last_space_check = 0
                 with temporary.open("wb") as arquivo:
                     for pedaco in resposta.iter_content(1 << 18):
                         control.checkpoint()
                         if pedaco:
                             arquivo.write(pedaco)
                             feito += len(pedaco)
+                            if feito - last_space_check >= (64 << 20):
+                                core._check_free_space(str(temporary))
+                                last_space_check = feito
                             progress(feito, total or feito, feito, total or feito)
                 return temporary.is_file() and temporary.stat().st_size > 0
-        except (requests.RequestException, OSError):
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise
+            if tentativa >= 2:
+                return False
+            _aguardar_com_controle(control, _espera(None, tentativa))
+        except requests.RequestException:
             if tentativa >= 2:
                 return False
             _aguardar_com_controle(control, _espera(None, tentativa))
@@ -1050,7 +1105,8 @@ def _baixar_proxy(cand: dict, temporary: Path, progress, control) -> bool:
         for tentativa in range(1, 3):
             control.checkpoint()
             try:
-                with requests.get(alvo, headers={"Accept": "*/*", "User-Agent": UA},
+                core._check_free_space(str(temporary))
+                with _session().get(alvo, headers={"Accept": "*/*", "User-Agent": UA},
                                   stream=True, timeout=(10, 60)) as resposta:
                     if resposta.status_code not in (200, 206):
                         if tentativa < 2:
@@ -1061,19 +1117,31 @@ def _baixar_proxy(cand: dict, temporary: Path, progress, control) -> bool:
                     if tipo.startswith("text/") or "json" in tipo:
                         break
                     total = int(resposta.headers.get("content-length") or 0)
+                    if total:
+                        core._check_free_space(str(temporary), total)
                     feito = 0
+                    last_space_check = 0
                     with temporary.open("wb") as arquivo:
                         for pedaco in resposta.iter_content(1 << 16):
                             control.checkpoint()
                             if pedaco:
                                 arquivo.write(pedaco)
                                 feito += len(pedaco)
+                                if feito - last_space_check >= (64 << 20):
+                                    core._check_free_space(str(temporary))
+                                    last_space_check = feito
                                 progress(feito, total or feito, feito, total or feito)
                     if temporary.is_file() and temporary.stat().st_size > 0:
                         _marcar_base(alvo)
                         return True
                     break
-            except (requests.RequestException, OSError):
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise
+                if tentativa >= 2:
+                    break
+                _aguardar_com_controle(control, _espera(None, tentativa))
+            except requests.RequestException:
                 if tentativa >= 2:
                     break
                 _aguardar_com_controle(control, _espera(None, tentativa))
@@ -1081,6 +1149,7 @@ def _baixar_proxy(cand: dict, temporary: Path, progress, control) -> bool:
 
 
 def _baixar_ffmpeg(cand: dict, temporary: Path, progress, control, url: str | None = None) -> bool:
+    core._check_free_space(str(temporary))
     cab = _headers_download(cand)
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-rw_timeout", "25000000",
            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "8",
@@ -1097,8 +1166,12 @@ def _baixar_ffmpeg(cand: dict, temporary: Path, progress, control, url: str | No
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, bufsize=1)
     try:
+        last_space_check = time.monotonic()
         while proc.poll() is None:
             control.checkpoint()
+            if time.monotonic() - last_space_check >= 30:
+                core._check_free_space(str(temporary))
+                last_space_check = time.monotonic()
             if proc.stdout is None:
                 break
             ready, _, _ = select.select([proc.stdout], [], [], 0.25)
@@ -1136,6 +1209,7 @@ def _baixar_ffmpeg(cand: dict, temporary: Path, progress, control, url: str | No
 
 
 def _baixar_ytdlp(cand: dict, alvo: Path, progress, control) -> str | None:
+    core._check_free_space(str(alvo) + ".mp4")
     cab = _headers_download(cand)
     cmd = [YTDLP, "-c", "--newline", "--no-warnings", "--no-playlist",
            "--socket-timeout", "20", "--retries", "5", "--fragment-retries", "5",
@@ -1151,8 +1225,12 @@ def _baixar_ytdlp(cand: dict, alvo: Path, progress, control) -> str | None:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, bufsize=1)
     try:
+        last_space_check = time.monotonic()
         while proc.poll() is None:
             control.checkpoint()
+            if time.monotonic() - last_space_check >= 30:
+                core._check_free_space(str(alvo) + ".mp4")
+                last_space_check = time.monotonic()
             if proc.stdout is None:
                 break
             ready, _, _ = select.select([proc.stdout], [], [], 0.25)

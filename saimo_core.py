@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import errno
 import re
 import select
 import shutil
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,11 +23,16 @@ CATALOGO = os.getenv("SAIMO_CATALOGO", "https://filmes-saimo.pages.dev").rstrip(
 PROXY = os.getenv("SAIMO_PROXY", "https://saimo-tv.pages.dev").rstrip("/")
 DESTINO = str(Path(os.getenv("SAIMO_DOWNLOAD_DIR", "./downloads")).expanduser().resolve())
 QUALIDADE = max(144, int(os.getenv("SAIMO_QUALITY", "1080")))
-SEGMENTOS = max(1, min(32, int(os.getenv("SAIMO_SEGMENTOS", "8"))))
+SEGMENTOS = max(1, min(32, int(os.getenv("SAIMO_SEGMENTOS", "4"))))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 REF_EMBED = "https://embedplayer2.xyz/"
-TIMEOUT, TENTATIVAS, CHUNK = 30, 4, 1 << 16
+TIMEOUT = max(5, int(os.getenv("SAIMO_HTTP_TIMEOUT_SECONDS", "30")))
+TENTATIVAS = max(1, min(6, int(os.getenv("SAIMO_HTTP_RETRIES", "4"))))
+CHUNK = max(1 << 14, min(1 << 20, int(os.getenv("SAIMO_DOWNLOAD_CHUNK_BYTES", str(1 << 16)))))
+MIN_FREE_SPACE = max(0, int(os.getenv("SAIMO_MIN_FREE_SPACE_BYTES", str(64 << 20))))
+MIN_DOWNLOAD_FILESYSTEM_BYTES = max(
+    0, int(os.getenv("SAIMO_DOWNLOAD_MIN_TOTAL_BYTES", "0")))
 SEM_PROXY = ("/api/curtitv", "curtitv://", "s23-cloudfront-net.lat", "s25-cloudfront-net.lat")
 PRECISA_RESOLVE = ("dbonline.tech-cdn.top", "hubby-dmca.com", "desativado.invalid")
 HOST_OK = (".77zzhf54vdll71.com", "dark-glade-b156.aa4f20382505.workers.dev")
@@ -57,6 +64,7 @@ class DownloadControl:
         self._cancelled = False
         self._resolve_deadline: float | None = None
         self._download_deadline: float | None = None
+        self._download_timeout_seconds = 0.0
 
     def pause(self) -> None:
         with self._lock:
@@ -87,16 +95,33 @@ class DownloadControl:
             if self._download_deadline is not None and time.monotonic() >= self._download_deadline:
                 raise DownloadAttemptTimeout()
             self._resolve_deadline = None
+            self._download_deadline = time.monotonic() + self._download_timeout_seconds
 
     def start_download(self, timeout_seconds: float) -> None:
-        """Start the bounded download attempt after a worker claims its slot."""
+        """Start the download inactivity window after a worker claims its slot."""
         with self._lock:
             if self._cancelled:
                 raise DownloadCancelled()
             if self._paused:
                 raise DownloadPaused()
             self._resolve_deadline = None
+            self._download_timeout_seconds = max(0, timeout_seconds)
             self._download_deadline = time.monotonic() + max(0, timeout_seconds)
+
+    def report_download_progress(self) -> None:
+        """Extend the inactivity deadline only when the transfer advances."""
+        with self._lock:
+            if self._cancelled:
+                raise DownloadCancelled()
+            if self._paused:
+                raise DownloadPaused()
+            now = time.monotonic()
+            if self._resolve_deadline is not None and now >= self._resolve_deadline:
+                raise DownloadResolveTimeout()
+            if self._download_deadline is not None and now >= self._download_deadline:
+                raise DownloadAttemptTimeout()
+            self._resolve_deadline = None
+            self._download_deadline = now + self._download_timeout_seconds
 
     def finish_resolving(self) -> None:
         """Clear the resolution timeout while a resolved job waits for a download slot."""
@@ -110,7 +135,7 @@ class DownloadControl:
             self._resolve_deadline = None
 
     def finish_download(self) -> None:
-        """Check the attempt limit and clear its deadline when downloading ends."""
+        """Check the inactivity deadline and clear it when downloading ends."""
         with self._lock:
             if self._cancelled:
                 raise DownloadCancelled()
@@ -139,8 +164,34 @@ def session() -> requests.Session:
     if value is None:
         value = requests.Session()
         value.headers.update({"User-Agent": UA, "Accept": "*/*"})
+        value.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=4, pool_block=True))
+        value.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4, pool_block=True))
         _thread_sessions.value = value
     return value
+
+
+def close_thread_session() -> None:
+    value = getattr(_thread_sessions, "value", None)
+    if value is not None:
+        try:
+            value.close()
+        finally:
+            _thread_sessions.value = None
+
+
+def check_download_filesystem(path: str | None = None):
+    target = path or DESTINO
+    usage = shutil.disk_usage(target)
+    if MIN_DOWNLOAD_FILESYSTEM_BYTES and usage.total < MIN_DOWNLOAD_FILESYSTEM_BYTES:
+        raise OSError(errno.ENOSPC, "download filesystem is below the configured capacity", target)
+    return usage
+
+
+def _check_free_space(path: str, expected_bytes: int = 0) -> None:
+    usage = check_download_filesystem(os.path.dirname(path) or ".")
+    required = MIN_FREE_SPACE + max(0, int(expected_bytes))
+    if usage.free < required:
+        raise OSError(errno.ENOSPC, "insufficient free space for download", path)
 
 
 def get(url: str, referer: str | None = None, binary: bool = False, stream: bool = False,
@@ -164,7 +215,7 @@ def get(url: str, referer: str | None = None, binary: bool = False, stream: bool
         except requests.RequestException as exc:
             last_error = type(exc).__name__
         if attempt < retries - 1:
-            time.sleep(1.2 * (attempt + 1))
+            time.sleep(min(8.0, 0.8 * (2 ** attempt)))
     raise RuntimeError(last_error)
 
 
@@ -300,6 +351,7 @@ def baixar_mp4(url: str, destino: str, cb=None, referer: str | None = None,
     if control:
         control.checkpoint()
     try:
+        _check_free_space(destino)
         request_headers = dict(base_headers)
         if offset:
             request_headers["Range"] = f"bytes={offset}-"
@@ -313,17 +365,27 @@ def baixar_mp4(url: str, destino: str, cb=None, referer: str | None = None,
         with response, open(temporary, "ab" if offset else "wb") as output:
             length = int(response.headers.get("Content-Length") or 0)
             total = offset + length if length else 0
+            if length:
+                _check_free_space(destino, length)
             done = offset
+            last_space_check = done
             for chunk in response.iter_content(CHUNK):
                 if control:
                     control.checkpoint()
                 if chunk:
                     output.write(chunk)
                     done += len(chunk)
+                    if done - last_space_check >= (64 << 20):
+                        _check_free_space(destino)
+                        last_space_check = done
                     if cb:
                         cb(done, total)
         os.replace(temporary, destino)
     except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
+        raise
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC and os.path.exists(temporary):
+            os.remove(temporary)
         raise
     except Exception:
         if os.path.exists(temporary):
@@ -360,6 +422,7 @@ def baixar_hls(master_url: str, destino: str, cb=None, referer: str | None = Non
         raise RuntimeError("playlist vazia")
     folder = destino + ".segs"
     os.makedirs(folder, exist_ok=True)
+    _check_free_space(destino)
 
     completed = 0
     downloaded_bytes = 0
@@ -373,14 +436,20 @@ def baixar_hls(master_url: str, destino: str, cb=None, referer: str | None = Non
         path = os.path.join(folder, f"{index:06d}.ts")
         downloaded_existing = os.path.exists(path) and os.path.getsize(path) > 0
         if not downloaded_existing:
+            _check_free_space(path)
             temporary = path + ".part"
             with get_fonte(segment_url, referer=ref, stream=True, cookies=segment_cookies,
                            extra_headers=headers, attempts=attempts) as response, open(temporary, "wb") as output:
+                segment_bytes = 0
                 for chunk in response.iter_content(CHUNK):
                     if control:
                         control.checkpoint()
                     if chunk:
                         output.write(chunk)
+                        segment_bytes += len(chunk)
+                        if segment_bytes >= (64 << 20):
+                            _check_free_space(path)
+                            segment_bytes = 0
                         with completed_lock:
                             downloaded_bytes += len(chunk)
                             if cb:
@@ -475,6 +544,7 @@ def baixar_hls_ffmpeg(master_url: str, destino: str, cb=None,
     manifest = get_fonte(playlist_url, referer=ref, extra_headers=headers, attempts=2)
     duration = sum(float(value) for value in re.findall(r"#EXTINF:([0-9.]+)", manifest))
     temporary = destino + ".part"
+    _check_free_space(destino)
     try:
         os.remove(temporary)
     except FileNotFoundError:
@@ -495,9 +565,13 @@ def baixar_hls_ffmpeg(master_url: str, destino: str, cb=None,
         raise RuntimeError("ffmpeg não encontrado; instale ffmpeg para baixar HLS") from exc
     try:
         buffer = ""
+        last_space_check = time.monotonic()
         while process.poll() is None:
             if control:
                 control.checkpoint()
+            if time.monotonic() - last_space_check >= 30:
+                _check_free_space(temporary)
+                last_space_check = time.monotonic()
             ready, _, _ = select.select([process.stdout], [], [], 0.25)
             if not ready or process.stdout is None:
                 continue
@@ -547,6 +621,7 @@ def baixar_hls_ffmpeg(master_url: str, destino: str, cb=None,
 def baixar(fontes: list[str | dict], destino_base: str, cb=None,
            control: DownloadControl | None = None) -> str | None:
     errors = []
+    _check_free_space(destino_base + ".mp4")
     for fonte in fontes:
         candidato = fonte if isinstance(fonte, dict) else {}
         url = str(candidato.get("url") or fonte)
@@ -572,6 +647,12 @@ def baixar(fontes: list[str | dict], destino_base: str, cb=None,
             return output
         except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
             raise
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise
+            errors.append(f"{type(exc).__name__}: {str(exc)[:120]}")
+            if os.path.exists(output):
+                os.remove(output)
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {str(exc)[:120]}")
             if os.path.exists(output):

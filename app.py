@@ -6,6 +6,9 @@ import json
 import hashlib
 import hmac
 import importlib.util
+import logging
+import asyncio
+import faulthandler
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
 import platform
@@ -18,7 +21,7 @@ import threading
 import time
 import traceback
 import unicodedata
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
@@ -27,27 +30,42 @@ import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
 import saimo_core as core
 import saimo_en
 
 load_dotenv()
+faulthandler.enable()
+logger = logging.getLogger("saimo")
+LOG_LEVEL = os.getenv("SAIMO_LOG_LEVEL", "INFO").upper()
+logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
 DB = Path(os.getenv("SAIMO_DB", "./data/catalog.db")).expanduser().resolve()
 TOKEN = os.getenv("SAIMO_TOKEN", "")
 TMDB_TOKEN = os.getenv("SAIMO_TMDB_TOKEN", "").strip()
 TMDB_API_KEY = os.getenv("SAIMO_TMDB_API_KEY", "").strip()
-PARALELO = max(1, min(8, int(os.getenv("SAIMO_PARALLEL", "3"))))
-RESOLVER_PARALLELO = max(1, min(10, int(os.getenv("SAIMO_RESOLVER_PARALLEL", "7"))))
-RESOLVER_TIMEOUT_SECONDS = 10 * 60
-DOWNLOAD_TIMEOUT_SECONDS = 15 * 60
+PARALELO = max(1, min(8, int(os.getenv("SAIMO_PARALLEL", "2"))))
+RESOLVER_PARALLELO = max(1, min(10, int(os.getenv("SAIMO_RESOLVER_PARALLEL", "2"))))
+PROGRESS_SAVE_INTERVAL = max(1.0, float(os.getenv("SAIMO_PROGRESS_SAVE_INTERVAL", "5")))
+STORAGE_CACHE_TTL = max(1.0, float(os.getenv("SAIMO_STORAGE_CACHE_TTL", "60")))
+POLLING_ACTIVE_INTERVAL_MS = max(1000, int(os.getenv("SAIMO_POLLING_ACTIVE_INTERVAL_MS", "3000")))
+POLLING_IDLE_INTERVAL_MS = max(5000, int(os.getenv("SAIMO_POLLING_IDLE_INTERVAL_MS", "30000")))
+CATALOG_SYNC_POLL_INTERVAL_MS = max(1000, int(os.getenv("SAIMO_CATALOG_SYNC_POLL_INTERVAL_MS", "5000")))
+STORAGE_POLL_INTERVAL_MS = max(10000, int(os.getenv("SAIMO_STORAGE_POLL_INTERVAL_MS", "60000")))
+RESOLVER_TIMEOUT_SECONDS = max(1, int(os.getenv("SAIMO_RESOLVER_TIMEOUT_SECONDS", "300")))
+DOWNLOAD_TIMEOUT_SECONDS = max(1, int(os.getenv("SAIMO_DOWNLOAD_TIMEOUT_SECONDS", "300")))
 MAX_RESOLVER_TIMEOUT_RETRIES = 3
-POSTERS = Path(os.getenv("SAIMO_POSTERS", "./static/posters")).expanduser().resolve()
-DB.parent.mkdir(parents=True, exist_ok=True)
-Path(core.DESTINO).mkdir(parents=True, exist_ok=True)
-POSTERS.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Saimo local", version="1.0.0")
+
+def _timeout_label(seconds: int) -> str:
+    if seconds >= 60 and seconds % 60 == 0:
+        minutes = seconds // 60
+        return f"{minutes} minuto" if minutes == 1 else f"{minutes} minutos"
+    return f"{seconds} segundo" if seconds == 1 else f"{seconds} segundos"
+
+
+POSTERS = Path(os.getenv("SAIMO_POSTERS", "./static/posters")).expanduser().resolve()
 fila: queue.Queue = queue.Queue()
 fila_download: queue.Queue = queue.Queue(maxsize=RESOLVER_PARALLELO)
 SEARCH_FTS = False
@@ -61,6 +79,62 @@ catalog_sync_thread: threading.Thread | None = None
 catalog_sync_lock_en = threading.Lock()
 catalog_sync_cancel_en = threading.Event()
 catalog_sync_thread_en: threading.Thread | None = None
+worker_shutdown = threading.Event()
+worker_threads: list[threading.Thread] = []
+active_progress: dict[int, dict[str, float | int]] = {}
+active_progress_lock = threading.Lock()
+storage_cache_lock = threading.Lock()
+storage_cache: tuple[float, dict[str, int | str | float]] | None = None
+
+
+@asynccontextmanager
+async def lifespan(application):
+    if core.MIN_DOWNLOAD_FILESYSTEM_BYTES:
+        core.check_download_filesystem()
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    Path(core.DESTINO).mkdir(parents=True, exist_ok=True)
+    POSTERS.mkdir(parents=True, exist_ok=True)
+    worker_shutdown.clear()
+    with fila_lock:
+        ids_enfileirados.clear()
+    preparar_armazenamento()
+    worker_threads.clear()
+    worker_threads.extend(
+        threading.Thread(target=worker, daemon=True, name=f"saimo-resolve-{index + 1}")
+        for index in range(RESOLVER_PARALLELO)
+    )
+    worker_threads.extend(
+        threading.Thread(target=download_worker, daemon=True, name=f"saimo-download-{index + 1}")
+        for index in range(PARALELO)
+    )
+    for thread in worker_threads:
+        thread.start()
+    try:
+        yield
+    finally:
+        worker_shutdown.set()
+        catalog_sync_cancel.set()
+        catalog_sync_cancel_en.set()
+        with controle_lock:
+            for control in tuple(controles.values()):
+                control.pause()
+        await asyncio.to_thread(_stop_background_workers)
+
+
+app = FastAPI(title="Saimo local", version="1.0.0", lifespan=lifespan)
+
+
+@app.get("/health", include_in_schema=False)
+def health():
+    return {"status": "ok"}
+
+
+@app.middleware("http")
+async def cache_static_posters(req: Request, call_next):
+    response = await call_next(req)
+    if req.url.path.startswith("/posters/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=86400")
+    return response
 ALPHA_VARIANTS = {
     "A": "aáàâãäåāăą", "C": "cçćč", "E": "eéèêëēĕėęě",
     "I": "iíìîïīĭįı", "N": "nñńňņ", "O": "oóòôõöøōŏő",
@@ -615,12 +689,34 @@ def _liberar_controle(job_id: int, control: core.DownloadControl) -> None:
             controles.pop(job_id, None)
 
 
+def _stop_background_workers() -> None:
+    for thread in (catalog_sync_thread, catalog_sync_thread_en):
+        if thread and thread.is_alive():
+            thread.join(timeout=5)
+    for _ in range(RESOLVER_PARALLELO):
+        fila.put(None)
+    for _ in range(PARALELO):
+        fila_download.put(None)
+    deadline = time.monotonic() + 50
+    for thread in worker_threads:
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+        if thread.is_alive():
+            logger.warning("Worker %s did not stop before the shutdown deadline", thread.name)
+
+
 def worker() -> None:
     """Resolve fontes e libera o worker para cuidar do próximo item da fila."""
     while True:
-        job_id, title, sources, output_base = fila.get()
+        task = fila.get()
+        if task is None:
+            fila.task_done()
+            break
+        job_id, title, sources, output_base = task
         with fila_lock:
             ids_enfileirados.discard(int(job_id))
+        if worker_shutdown.is_set():
+            fila.task_done()
+            continue
         con = db()
         control = core.DownloadControl()
         phase = "inicializando"
@@ -693,7 +789,8 @@ def worker() -> None:
                 elif row and row["status"] == "resolvendo":
                     timeout_count = int(row["resolver_timeouts"] or 0) + 1
                     if timeout_count <= MAX_RESOLVER_TIMEOUT_RETRIES:
-                        notice = (f"A resolução ou o início do download passou de 10 minutos; tentativa automática "
+                        timeout_label = _timeout_label(RESOLVER_TIMEOUT_SECONDS)
+                        notice = (f"A resolução ou o início do download passou de {timeout_label}; tentativa automática "
                                   f"{timeout_count}/{MAX_RESOLVER_TIMEOUT_RETRIES} movida para o fim da fila.")
                         con.execute("UPDATE jobs SET status='fila',resolver_timeouts=?,erro=NULL,diagnostico=NULL,"
                                     "erro_em=NULL,aviso=?,resolvendo_desde=NULL WHERE id=?",
@@ -701,7 +798,8 @@ def worker() -> None:
                         requeue_task = (job_id, title, task_data.get("sources", sources),
                                         task_data.get("output_base", output_base))
                     else:
-                        error_message = ("A resolução ou o início do download excedeu 10 minutos após "
+                        error_message = (f"A resolução ou o início do download excedeu "
+                                         f"{_timeout_label(RESOLVER_TIMEOUT_SECONDS)} após "
                                          f"{MAX_RESOLVER_TIMEOUT_RETRIES} reencaminhamentos automáticos.")
                         diagnostic = _salvar_diagnostico_job(
                             con, job_id, title, task_data, phase, error_message,
@@ -715,16 +813,23 @@ def worker() -> None:
                 enfileirar(requeue_task)
         except core.DownloadPaused:
             row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            with active_progress_lock:
+                final_progress = active_progress.get(job_id, {}).copy()
             if row and row["status"] == "cancelando":
                 limpar_dados_job(output_base)
-                con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
+                con.execute("UPDATE jobs SET status='cancelado',pct=0,bytes_done=0,bytes_total=0,"
+                            "arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
                             (job_id,))
             else:
-                con.execute("UPDATE jobs SET status='pausado',erro=NULL,resolvendo_desde=NULL WHERE id=?", (job_id,))
+                con.execute("UPDATE jobs SET status='pausado',pct=?,bytes_done=?,bytes_total=?,erro=NULL,"
+                            "resolvendo_desde=NULL WHERE id=?",
+                            (final_progress.get("pct", 0), final_progress.get("bytes_done", 0),
+                             final_progress.get("bytes_total", 0), job_id))
             con.commit()
         except core.DownloadCancelled:
             limpar_dados_job(output_base)
-            con.execute("UPDATE jobs SET status='cancelado',pct=0,arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
+            con.execute("UPDATE jobs SET status='cancelado',pct=0,bytes_done=0,bytes_total=0,"
+                        "arquivo=NULL,erro=NULL,resolvendo_desde=NULL WHERE id=?",
                         (job_id,))
             con.commit()
         except Exception as exc:
@@ -746,20 +851,31 @@ def worker() -> None:
         finally:
             if not handed_off:
                 _liberar_controle(job_id, control)
-            con.close()
-            fila.task_done()
+            try:
+                con.close()
+                saimo_en.close_thread_resources()
+                core.close_thread_session()
+            except Exception as exc:
+                logger.warning("Could not close resolver worker resources: %s", type(exc).__name__)
+            finally:
+                fila.task_done()
 
 
 def download_worker() -> None:
     """Baixa fontes já resolvidas sem ocupar os workers de resolução."""
     while True:
-        job_id, title, resolved, output_base, control, task_data, is_original = fila_download.get()
+        task = fila_download.get()
+        if task is None:
+            fila_download.task_done()
+            break
+        job_id, title, resolved, output_base, control, task_data, is_original = task
         con = db()
         progress_lock = threading.Lock()
         phase = "iniciando download"
         attempts = []
         download_started = {"value": False}
-        last_progress = {"time": 0.0, "units": -1.0}
+        last_transfer_progress = {"value": None}
+        last_progress = {"time": 0.0}
         source_errors = []
         sources = task_data.get("sources", [])
         requeue_task = None
@@ -780,37 +896,45 @@ def download_worker() -> None:
             def progress(done: int, total: int, bytes_done: int | None = None,
                          bytes_total: int | None = None) -> None:
                 started_now = False
+                downloaded = done if bytes_done is None else bytes_done
+                total_bytes = total if bytes_total is None else bytes_total
+                marker = (int(done or 0), int(downloaded or 0))
+                transfer_advanced = marker != last_transfer_progress["value"]
                 if not download_started["value"]:
-                    has_progress = done > 0 or (bytes_done is not None and bytes_done > 0)
-                    if not has_progress:
+                    if not any(marker):
                         control.checkpoint()
                         return
                     control.confirm_download_started()
                     download_started["value"] = True
                     started_now = True
+                elif transfer_advanced:
+                    control.report_download_progress()
                 else:
                     control.checkpoint()
+                last_transfer_progress["value"] = marker
                 percent = min(99.9, done / total * 100) if total else 0
+                with active_progress_lock:
+                    active_progress[job_id] = {
+                        "pct": percent,
+                        "bytes_done": int(downloaded or 0),
+                        "bytes_total": int(total_bytes or 0),
+                    }
                 with progress_lock:
                     now = time.monotonic()
                     final_update = total > 0 and done >= total
                     if (not started_now and not final_update and
-                            done - last_progress["units"] < (1 << 20) and
-                            now - last_progress["time"] < 0.5):
+                            now - last_progress["time"] < PROGRESS_SAVE_INTERVAL):
                         return
                     if started_now:
                         con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
                                     "resolvendo_desde=NULL,aviso=NULL,resolver_timeouts=0 WHERE id=?",
-                                    (percent, done if bytes_done is None else bytes_done,
-                                     total if bytes_total is None else bytes_total, job_id))
+                                    (percent, downloaded, total_bytes, job_id))
                     else:
                         con.execute("UPDATE jobs SET pct=?,status='baixando',bytes_done=?,bytes_total=?,"
                                     "resolvendo_desde=NULL WHERE id=?",
-                                    (percent, done if bytes_done is None else bytes_done,
-                                     total if bytes_total is None else bytes_total, job_id))
+                                    (percent, downloaded, total_bytes, job_id))
                     con.commit()
                     last_progress["time"] = now
-                    last_progress["units"] = done
 
             result = None
             if is_original:
@@ -899,8 +1023,8 @@ def download_worker() -> None:
                     con.execute("UPDATE jobs SET status='pausado',erro=NULL,aviso=NULL,resolvendo_desde=NULL "
                                 "WHERE id=?", (job_id,))
                 elif row and row["status"] in ("resolvendo", "aguardando_download", "baixando"):
-                    notice = ("O download passou de 15 minutos; o progresso parcial foi preservado quando "
-                              "possível e o job voltou para o fim da fila.")
+                    notice = (f"O download ficou sem progresso por {_timeout_label(DOWNLOAD_TIMEOUT_SECONDS)}; "
+                              "o progresso parcial foi preservado quando possível e o job voltou para o fim da fila.")
                     con.execute("UPDATE jobs SET status='fila',erro=NULL,diagnostico=NULL,erro_em=NULL,aviso=?,"
                                 "resolvendo_desde=NULL WHERE id=?", (notice, job_id))
                     requeue_task = (job_id, title, task_data.get("sources", sources),
@@ -919,7 +1043,8 @@ def download_worker() -> None:
                 elif row and row["status"] in ("resolvendo", "aguardando_download", "baixando"):
                     timeout_count = int(row["resolver_timeouts"] or 0) + 1
                     if timeout_count <= MAX_RESOLVER_TIMEOUT_RETRIES:
-                        notice = (f"A resolução ou o início do download passou de 10 minutos; tentativa automática "
+                        timeout_label = _timeout_label(RESOLVER_TIMEOUT_SECONDS)
+                        notice = (f"A resolução ou o início do download passou de {timeout_label}; tentativa automática "
                                   f"{timeout_count}/{MAX_RESOLVER_TIMEOUT_RETRIES} movida para o fim da fila.")
                         con.execute("UPDATE jobs SET status='fila',resolver_timeouts=?,erro=NULL,diagnostico=NULL,"
                                     "erro_em=NULL,aviso=?,resolvendo_desde=NULL WHERE id=?",
@@ -927,7 +1052,8 @@ def download_worker() -> None:
                         requeue_task = (job_id, title, task_data.get("sources", sources),
                                         task_data.get("output_base", output_base))
                     else:
-                        error_message = ("A resolução ou o início do download excedeu 10 minutos após "
+                        error_message = (f"A resolução ou o início do download excedeu "
+                                         f"{_timeout_label(RESOLVER_TIMEOUT_SECONDS)} após "
                                          f"{MAX_RESOLVER_TIMEOUT_RETRIES} reencaminhamentos automáticos.")
                         diagnostic = _salvar_diagnostico_job(
                             con, job_id, title, task_data, phase, error_message,
@@ -969,17 +1095,18 @@ def download_worker() -> None:
             con.commit()
         finally:
             _liberar_controle(job_id, control)
-            con.close()
-            fila_download.task_done()
+            with active_progress_lock:
+                active_progress.pop(job_id, None)
+            try:
+                con.close()
+                saimo_en.close_thread_resources()
+                core.close_thread_session()
+            except Exception as exc:
+                logger.warning("Could not close download worker resources: %s", type(exc).__name__)
+            finally:
+                fila_download.task_done()
         if requeue_task:
             enfileirar(requeue_task)
-
-
-preparar_armazenamento()
-for _ in range(RESOLVER_PARALLELO):
-    threading.Thread(target=worker, daemon=True, name="saimo-resolve-worker").start()
-for _ in range(PARALELO):
-    threading.Thread(target=download_worker, daemon=True, name="saimo-download-worker").start()
 
 
 @app.get("/api/catalog/letters")
@@ -1393,6 +1520,17 @@ async def download(req: Request):
     checar(req)
     try:
         body = await req.json()
+    except (ValueError, TypeError):
+        raise HTTPException(400, "item_id inválido")
+    return await run_in_threadpool(_download_from_body, body)
+
+
+def _download_from_body(body: object):
+    try:
+        core.check_download_filesystem()
+    except OSError as exc:
+        raise HTTPException(503, "filesystem de downloads indisponível ou inesperado") from exc
+    try:
         item_id = int(body.get("item_id"))
     except (ValueError, TypeError, AttributeError):
         raise HTTPException(400, "item_id inválido")
@@ -1517,20 +1655,26 @@ def jobs(req: Request, pagina: int = 0, limite: int = 25):
         paginas = (total + limite - 1) // limite
         pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
-            "SELECT * FROM jobs WHERE hidden=0 AND status NOT IN ('concluido','erro') ORDER BY CASE status "
+            "SELECT id,titulo,arquivo,status,pct,erro,criado,concluido_em,erro_em,bytes_done,bytes_total,"
+            "item_id,hidden,aviso,iniciado_em,resolvendo_desde,resolver_timeouts "
+            "FROM jobs WHERE hidden=0 AND status NOT IN ('concluido','erro') ORDER BY CASE status "
             "WHEN 'baixando' THEN 0 WHEN 'resolvendo' THEN 1 WHEN 'aguardando_download' THEN 2 "
             "WHEN 'pausando' THEN 3 WHEN 'cancelando' THEN 4 WHEN 'fila' THEN 5 WHEN 'pausado' THEN 6 "
             "WHEN 'cancelado' THEN 7 ELSE 8 END, "
             "id DESC LIMIT ? OFFSET ?", (limite, pagina * limite))]
         active_rows = [dict(row) for row in con.execute(
-            "SELECT * FROM jobs WHERE hidden=0 AND status IN "
+            "SELECT id,titulo,arquivo,status,pct,erro,criado,concluido_em,erro_em,bytes_done,bytes_total,"
+            "item_id,hidden,aviso,iniciado_em,resolvendo_desde,resolver_timeouts FROM jobs "
+            "WHERE hidden=0 AND status IN "
             "('resolvendo','aguardando_download','baixando','pausando','cancelando') ORDER BY id DESC")]
-        # O relatório completo só é carregado quando o usuário abre o modal;
-        # a lista é consultada em intervalos curtos durante o progresso.
-        for row in rows + active_rows:
-            row.pop("diagnostico", None)
         counts = {row["status"]: row["total"] for row in
                   con.execute("SELECT status,COUNT(*) AS total FROM jobs WHERE hidden=0 GROUP BY status")}
+    with active_progress_lock:
+        progress_snapshot = {job_id: progress.copy() for job_id, progress in active_progress.items()}
+    for row in rows + active_rows:
+        progress = progress_snapshot.get(int(row["id"]))
+        if progress:
+            row.update(progress)
     return {"jobs": rows, "ativos": active_rows, "counts": counts, "total": total, "pagina": pagina,
             "limite": limite, "paginas": paginas}
 
@@ -1599,33 +1743,52 @@ def job_diagnostic(req: Request, job_id: int):
             "diagnostico": diagnostic}
 
 
+def _completed_jobs_page(con: sqlite3.Connection, pagina: int = 0,
+                         limite: int = 25) -> dict:
+    pagina = max(0, pagina)
+    limite = max(1, min(50, limite))
+    total = con.execute(
+        "SELECT COUNT(*) FROM jobs WHERE hidden=0 AND status='concluido'").fetchone()[0]
+    paginas = (total + limite - 1) // limite
+    pagina = min(pagina, max(0, paginas - 1))
+    rows = [dict(row) for row in con.execute(
+        "SELECT j.id,j.titulo,j.arquivo,j.concluido_em,j.criado,j.aviso,"
+        "CASE WHEN i.tipo IN ('f','s') THEN i.tipo "
+        "WHEN j.arquivo GLOB 'movies/*' THEN 'f' "
+        "WHEN j.arquivo GLOB 'series/*' THEN 's' END AS tipo,"
+        "COALESCE(NULLIF(j.bytes_done,0),NULLIF(j.bytes_total,0),0) AS tamanho "
+        "FROM jobs j LEFT JOIN items i ON i.id=j.item_id "
+        "WHERE j.hidden=0 AND j.status='concluido' "
+        "ORDER BY COALESCE(j.concluido_em,j.criado) DESC,j.id DESC LIMIT ? OFFSET ?",
+        (limite, pagina * limite))]
+    return {"jobs": rows, "total": total, "pagina": pagina,
+            "limite": limite, "paginas": paginas}
+
+
 @app.get("/api/jobs/completed")
 def completed_jobs(req: Request, pagina: int = 0, limite: int = 25):
     checar(req)
-    pagina = max(0, pagina)
-    limite = max(1, min(50, limite))
     with session() as con:
-        total = con.execute(
-            "SELECT COUNT(*) FROM jobs WHERE hidden=0 AND status='concluido'").fetchone()[0]
-        paginas = (total + limite - 1) // limite
-        pagina = min(pagina, max(0, paginas - 1))
-        rows = [dict(row) for row in con.execute(
-            "SELECT id,titulo,arquivo,concluido_em,criado,aviso FROM jobs "
-            "WHERE hidden=0 AND status='concluido' "
-            "ORDER BY COALESCE(concluido_em,criado) DESC,id DESC LIMIT ? OFFSET ?",
-            (limite, pagina * limite))]
-    return {"jobs": rows, "total": total, "pagina": pagina,
-            "limite": limite, "paginas": paginas}
+        result = _completed_jobs_page(con, pagina, limite)
+    return result
 
 
 @app.get("/api/storage")
 def storage(req: Request):
     checar(req)
-    usage = shutil.disk_usage(core.DESTINO)
-    used = usage.total - usage.free
-    percent_used = (used / usage.total * 100) if usage.total else 0
-    return {"pasta": core.DESTINO, "total": usage.total, "usado": used,
-            "livre": usage.free, "percentual_usado": round(percent_used, 1)}
+    global storage_cache
+    now = time.monotonic()
+    with storage_cache_lock:
+        if storage_cache and now - storage_cache[0] < STORAGE_CACHE_TTL:
+            return dict(storage_cache[1])
+        usage = shutil.disk_usage(core.DESTINO)
+        used = usage.total - usage.free
+        percent_used = (used / usage.total * 100) if usage.total else 0
+        result = {"pasta": core.DESTINO, "total": usage.total, "usado": used,
+                  "livre": usage.free, "percentual_usado": round(percent_used, 1),
+                  "escopo": "filesystem"}
+        storage_cache = (now, result)
+        return dict(result)
 
 
 @app.post("/api/jobs/pause-all")
@@ -1847,6 +2010,10 @@ async def retry_job(req: Request, job_id: int):
         body = {}
     if not isinstance(body, dict):
         body = {}
+    return await run_in_threadpool(_retry_job, job_id, body)
+
+
+def _retry_job(job_id: int, body: dict):
     task = None
     with controle_lock:
         with session() as con:
@@ -1959,6 +2126,10 @@ async def clear_jobs(req: Request):
         scope = body.get("scope")
     except (ValueError, AttributeError):
         raise HTTPException(400, "escopo inválido")
+    return await run_in_threadpool(_clear_jobs, scope)
+
+
+def _clear_jobs(scope: object):
     if scope not in ("completed", "list"):
         raise HTTPException(400, "escopo inválido")
 
@@ -2001,7 +2172,8 @@ def _contagens_jobs() -> dict[str, int]:
 
 @app.get("/api/arquivos")
 def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
-          limite: int = 25):
+          limite: int = 25, incluir_concluidos: bool = False,
+          pagina_concluidos: int = 0, limite_concluidos: int = 25):
     checar(req)
     limite = max(1, min(100, limite))
     pages = {
@@ -2012,26 +2184,35 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
     with session() as con:
         for folder in ("movies", "series"):
             path_pattern = f"{folder}/*"
-            total = con.execute(
-                "SELECT COUNT(DISTINCT arquivo) FROM jobs "
-                "WHERE status='concluido' AND arquivo GLOB ? "
-                "AND arquivo IS NOT NULL AND arquivo!=''",
-                (path_pattern,)).fetchone()[0]
-            total = int(total or 0)
-            page_count = (total + limite - 1) // limite
-            page = min(pages[folder], max(0, page_count - 1))
-            rows = con.execute(
+            kind = "f" if folder == "movies" else "s"
+            latest_files = (
                 "WITH latest AS ("
                 " SELECT arquivo,MAX(id) AS id FROM jobs"
                 " WHERE status='concluido' AND arquivo GLOB ?"
                 " AND arquivo IS NOT NULL AND arquivo!=''"
                 " GROUP BY arquivo"
-                ") SELECT j.arquivo,j.iniciado_em,j.criado,"
-                "COALESCE(NULLIF(j.bytes_done,0),NULLIF(j.bytes_total,0),0) AS tamanho"
+                "), classified AS ("
+                " SELECT j.arquivo,j.iniciado_em,j.criado,j.concluido_em,j.id,"
+                " CASE WHEN i.tipo IN ('f','s') THEN i.tipo"
+                " WHEN j.arquivo GLOB 'movies/*' THEN 'f'"
+                " WHEN j.arquivo GLOB 'series/*' THEN 's' END AS tipo,"
+                " COALESCE(NULLIF(j.bytes_done,0),NULLIF(j.bytes_total,0),0) AS tamanho"
                 " FROM latest l JOIN jobs j ON j.id=l.id"
-                " ORDER BY COALESCE(j.concluido_em,j.criado) DESC,j.id DESC"
-                " LIMIT ? OFFSET ?",
-                (path_pattern, limite, page * limite)).fetchall()
+                " LEFT JOIN items i ON i.id=j.item_id"
+                ") "
+            )
+            media_filter = "(lower(arquivo) LIKE '%.mp4' OR lower(arquivo) LIKE '%.mkv')"
+            total = con.execute(
+                latest_files + f"SELECT COUNT(*) FROM classified WHERE tipo=? AND {media_filter}",
+                (path_pattern, kind)).fetchone()[0]
+            total = int(total or 0)
+            page_count = (total + limite - 1) // limite
+            page = min(pages[folder], max(0, page_count - 1))
+            rows = con.execute(
+                latest_files + f"SELECT arquivo,iniciado_em,criado,tipo,tamanho FROM classified "
+                f"WHERE tipo=? AND {media_filter} "
+                "ORDER BY COALESCE(concluido_em,criado) DESC,id DESC LIMIT ? OFFSET ?",
+                (path_pattern, kind, limite, page * limite)).fetchall()
             entries = []
             for row in rows:
                 # Validação lexical evita acesso ao sistema de arquivos durante a listagem.
@@ -2042,12 +2223,16 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
                 if relative.suffix.lower() not in (".mp4", ".mkv"):
                     continue
                 relative_name = relative.as_posix()
-                entries.append({"nome": relative_name, "tamanho": int(row["tamanho"] or 0),
+                entries.append({"nome": relative_name, "tipo": row["tipo"],
+                                "tamanho": int(row["tamanho"] or 0),
                                 "inicio": row["iniciado_em"] or row["criado"],
                                 "inicio_aproximado": not bool(row["iniciado_em"]),
                                 "url": ticket_media(relative_name)})
             result[folder] = {"arquivos": entries, "total": total,
                               "pagina": page, "paginas": page_count}
+        if incluir_concluidos:
+            result["concluidos"] = _completed_jobs_page(
+                con, pagina_concluidos, limite_concluidos)
     return result
 
 
@@ -2086,7 +2271,11 @@ def remove_media(req: Request, caminho: str):
 def config(req: Request, somente_pasta: bool = False):
     checar(req)
     if somente_pasta:
-        return {"pasta": core.DESTINO}
+        return {"pasta": core.DESTINO,
+                "polling_active_interval_ms": POLLING_ACTIVE_INTERVAL_MS,
+                "polling_idle_interval_ms": POLLING_IDLE_INTERVAL_MS,
+                "catalog_sync_poll_interval_ms": CATALOG_SYNC_POLL_INTERVAL_MS,
+                "storage_poll_interval_ms": STORAGE_POLL_INTERVAL_MS}
     with session() as con:
         item_count = con.execute("SELECT COUNT(*) FROM items").fetchone()[0]
         poster_rows = con.execute(

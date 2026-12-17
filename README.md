@@ -26,8 +26,21 @@ SAIMO_DB=./data/catalog.db
 SAIMO_POSTERS=./static/posters
 SAIMO_QUALITY=1080
 SAIMO_PARALLEL=2
-SAIMO_RESOLVER_PARALLEL=5
-SAIMO_SEGMENTOS=8
+SAIMO_RESOLVER_PARALLEL=2
+SAIMO_RESOLVER_TIMEOUT_SECONDS=300
+SAIMO_DOWNLOAD_TIMEOUT_SECONDS=300
+SAIMO_SEGMENTOS=4
+SAIMO_PROGRESS_SAVE_INTERVAL=5
+SAIMO_STORAGE_CACHE_TTL=60
+SAIMO_POLLING_ACTIVE_INTERVAL_MS=3000
+SAIMO_POLLING_IDLE_INTERVAL_MS=30000
+SAIMO_CATALOG_SYNC_POLL_INTERVAL_MS=5000
+SAIMO_STORAGE_POLL_INTERVAL_MS=60000
+SAIMO_MIN_FREE_SPACE_BYTES=67108864
+SAIMO_HTTP_TIMEOUT_SECONDS=30
+SAIMO_HTTP_RETRIES=4
+SAIMO_DOWNLOAD_CHUNK_BYTES=65536
+SAIMO_LOG_LEVEL=INFO
 SAIMO_TOKEN=
 SAIMO_CATALOGO=https://filmes-saimo.pages.dev
 SAIMO_PROXY=https://saimo-tv.pages.dev
@@ -140,8 +153,14 @@ docker compose down
 ## Notas
 
 - A primeira sincronização pode levar alguns minutos. Execute novamente para atualizar o catálogo.
-- `SAIMO_RESOLVER_PARALLEL` controla quantas fontes são resolvidas simultaneamente (padrão 5); `SAIMO_PARALLEL` controla quantos arquivos são baixados ao mesmo tempo (padrão 2). `SAIMO_SEGMENTOS` controla os segmentos paralelos de cada fonte HLS.
-- Jobs enfileirados e pausados são persistidos no SQLite e retomados quando o servidor reinicia. Pausas preservam partes concluídas; downloads HTTP retomam do ponto salvo quando a fonte aceita requisições Range, e HLS reutiliza segmentos já baixados. Cada tentativa de download tem limite de 15 minutos; ao atingir o prazo, o job volta ao fim da fila para liberar a vaga, mantendo o progresso parcial quando a fonte permite retomada.
+- `SAIMO_RESOLVER_PARALLEL` controla quantas fontes são resolvidas simultaneamente (padrão 2); `SAIMO_PARALLEL` controla quantos arquivos são baixados ao mesmo tempo (padrão 2). `SAIMO_SEGMENTOS` controla os segmentos paralelos de cada fonte HLS (padrão 4).
+- Jobs enfileirados e pausados são persistidos no SQLite e retomados quando o servidor reinicia. Pausas preservam partes concluídas; downloads HTTP retomam do ponto salvo quando a fonte aceita requisições Range, e HLS reutiliza segmentos já baixados. `SAIMO_RESOLVER_TIMEOUT_SECONDS` define o limite para resolver fontes (300 segundos por padrão); após três reencaminhamentos por timeout, o job é marcado com erro. `SAIMO_DOWNLOAD_TIMEOUT_SECONDS` define quanto tempo o download pode ficar sem progresso (300 segundos por padrão); ao atingir o limite, o job volta ao fim da fila e mantém o progresso parcial quando a fonte permite retomada. Esse limite é renovado apenas quando há avanço, então uma transferência ativa pode durar mais de cinco minutos.
+- A interface consulta downloads ativos a cada 3 segundos e fica em 30 segundos quando não há trabalho ativo. Consultas periódicas param com a aba do navegador oculta e são atualizadas ao voltar. O histórico é carregado ao abrir Downloads e atualizado quando os contadores mudam; o espaço do filesystem é consultado a cada 60 segundos e usa cache no servidor.
+- O carregamento de concluídos combina as tabelas de filmes/séries e a página do histórico na resposta de `/api/arquivos`, evitando uma chamada HTTP separada; `/api/jobs/completed` continua disponível para clientes existentes.
+- `SAIMO_PROGRESS_SAVE_INTERVAL` agrupa gravações intermediárias de progresso no SQLite; conclusão, pausa, cancelamento e falha continuam sendo persistidos imediatamente. `SAIMO_STORAGE_CACHE_TTL` define o TTL do cache de capacidade do filesystem. `SAIMO_MIN_FREE_SPACE_BYTES` reserva espaço livre (64 MiB por padrão), e a transferência verifica novamente o espaço durante gravações grandes. `SAIMO_DOWNLOAD_MIN_TOTAL_BYTES` pode exigir uma capacidade mínima para o volume de downloads; configure-o para `4000000000000` no host com mergerFS de aproximadamente 8 TB para impedir gravações no disco raiz se a montagem não estiver presente.
+- Arquivos `.part` e segmentos HLS ficam ao lado do destino final dentro de `/downloads`, mantendo a retomada e a movimentação no mesmo filesystem. O endpoint de armazenamento informa a ocupação do filesystem montado, não calcula o tamanho recursivo da pasta de downloads.
+- Playwright só abre Chromium quando um resolvedor precisa de captura no navegador; o navegador e o cliente HTTP da thread são fechados ao terminar o job. A cache de verificações EN tem limite de 2.048 entradas.
+- O Compose habilita `init`, espera até 75 segundos no encerramento, limita a rotação do log e usa `/health` como healthcheck leve. As linhas de acesso HTTP bem-sucedidas do Uvicorn ficam desabilitadas; os avisos e erros da aplicação continuam disponíveis nos logs.
 - A busca usa o tokenizer trigram do FTS5 quando a versão de SQLite o oferece; em versões sem esse recurso, usa busca SQLite convencional.
 - Fontes DASH (`.mpd`) e playlists HLS criptografadas ou com mapas/faixas de bytes não são suportadas; a fila informa esse motivo no erro do job.
 - `SAIMO_TOKEN` protege a API e os arquivos servidos por `/media`. Deixe o servidor acessível apenas a pessoas de confiança.

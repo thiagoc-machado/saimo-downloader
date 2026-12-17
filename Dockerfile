@@ -3,6 +3,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PYTHONFAULTHANDLER=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 RUN apt-get update \
@@ -23,4 +24,4 @@ RUN mkdir -p /app/data /app/static/posters /downloads
 
 EXPOSE 8787
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8787"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8787", "--timeout-graceful-shutdown", "60", "--no-access-log"]

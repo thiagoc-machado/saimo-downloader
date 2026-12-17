@@ -3,6 +3,8 @@ services:
     build: .
     container_name: saimo-local
     restart: unless-stopped
+    init: true
+    stop_grace_period: 75s
     env_file:
       - .env
     environment:
@@ -11,7 +13,23 @@ services:
       SAIMO_DOWNLOAD_DIR: /downloads
       SAIMO_QUALITY: ${SAIMO_QUALITY:-1080}
       SAIMO_PARALLEL: ${SAIMO_PARALLEL:-2}
-      SAIMO_SEGMENTOS: ${SAIMO_SEGMENTOS:-8}
+      SAIMO_RESOLVER_PARALLEL: ${SAIMO_RESOLVER_PARALLEL:-2}
+      SAIMO_RESOLVER_TIMEOUT_SECONDS: ${SAIMO_RESOLVER_TIMEOUT_SECONDS:-300}
+      SAIMO_DOWNLOAD_TIMEOUT_SECONDS: ${SAIMO_DOWNLOAD_TIMEOUT_SECONDS:-300}
+      SAIMO_SEGMENTOS: ${SAIMO_SEGMENTOS:-4}
+      SAIMO_PROGRESS_SAVE_INTERVAL: ${SAIMO_PROGRESS_SAVE_INTERVAL:-5}
+      SAIMO_STORAGE_CACHE_TTL: ${SAIMO_STORAGE_CACHE_TTL:-60}
+      SAIMO_POLLING_ACTIVE_INTERVAL_MS: ${SAIMO_POLLING_ACTIVE_INTERVAL_MS:-3000}
+      SAIMO_POLLING_IDLE_INTERVAL_MS: ${SAIMO_POLLING_IDLE_INTERVAL_MS:-30000}
+      SAIMO_CATALOG_SYNC_POLL_INTERVAL_MS: ${SAIMO_CATALOG_SYNC_POLL_INTERVAL_MS:-5000}
+      SAIMO_STORAGE_POLL_INTERVAL_MS: ${SAIMO_STORAGE_POLL_INTERVAL_MS:-60000}
+      SAIMO_MIN_FREE_SPACE_BYTES: ${SAIMO_MIN_FREE_SPACE_BYTES:-67108864}
+      SAIMO_DOWNLOAD_MIN_TOTAL_BYTES: ${SAIMO_DOWNLOAD_MIN_TOTAL_BYTES:-0}
+      SAIMO_HTTP_TIMEOUT_SECONDS: ${SAIMO_HTTP_TIMEOUT_SECONDS:-30}
+      SAIMO_HTTP_RETRIES: ${SAIMO_HTTP_RETRIES:-4}
+      SAIMO_DOWNLOAD_CHUNK_BYTES: ${SAIMO_DOWNLOAD_CHUNK_BYTES:-65536}
+      SAIMO_LOG_LEVEL: ${SAIMO_LOG_LEVEL:-INFO}
+      PYTHONFAULTHANDLER: "1"
       SAIMO_TOKEN: ${SAIMO_TOKEN:-}
       SAIMO_CATALOGO: ${SAIMO_CATALOGO:-https://filmes-saimo.pages.dev}
       SAIMO_PROXY: ${SAIMO_PROXY:-https://saimo-tv.pages.dev}
@@ -22,3 +40,18 @@ services:
       - ./static/posters:/app/static/posters
       - ${SAIMO_DOWNLOADS_PATH:-./downloads}:/downloads
     user: "${SAIMO_UID:-1000}:${SAIMO_GID:-1000}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2).read()"
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
