@@ -299,6 +299,7 @@ def preparar_armazenamento() -> None:
             pct REAL DEFAULT 0, erro TEXT, criado TEXT DEFAULT CURRENT_TIMESTAMP,
             concluido_em TEXT, erro_em TEXT, task_json TEXT, bytes_done INTEGER DEFAULT 0, bytes_total INTEGER DEFAULT 0,
             item_id INTEGER, hidden INTEGER DEFAULT 0, aviso TEXT, iniciado_em TEXT, resolvendo_desde TEXT,
+            baixando_desde TEXT,
             resolver_timeouts INTEGER NOT NULL DEFAULT 0)""")
         columns = {row[1] for row in con.execute("PRAGMA table_info(jobs)")}
         if "task_json" not in columns:
@@ -315,7 +316,12 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE jobs ADD COLUMN aviso TEXT")
         if "concluido_em" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN concluido_em TEXT")
-        con.execute("UPDATE jobs SET concluido_em=criado WHERE status='concluido' AND concluido_em IS NULL")
+        # Versões anteriores preencheram horários ausentes com `criado`, que é o início do job.
+        # Limpe esses valores apenas uma vez para não apresentar o início como conclusão.
+        if con.execute("PRAGMA user_version").fetchone()[0] < 1:
+            con.execute("UPDATE jobs SET concluido_em=NULL WHERE status='concluido' "
+                        "AND concluido_em=criado")
+            con.execute("PRAGMA user_version=1")
         if "erro_em" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN erro_em TEXT")
         if "diagnostico" not in columns:
@@ -324,6 +330,8 @@ def preparar_armazenamento() -> None:
             con.execute("ALTER TABLE jobs ADD COLUMN iniciado_em TEXT")
         if "resolvendo_desde" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN resolvendo_desde TEXT")
+        if "baixando_desde" not in columns:
+            con.execute("ALTER TABLE jobs ADD COLUMN baixando_desde TEXT")
         if "resolver_timeouts" not in columns:
             con.execute("ALTER TABLE jobs ADD COLUMN resolver_timeouts INTEGER NOT NULL DEFAULT 0")
         for row in con.execute(
@@ -887,7 +895,8 @@ def download_worker() -> None:
                 if not row or row["status"] != "aguardando_download":
                     control.checkpoint()
                     continue
-                con.execute("UPDATE jobs SET status='baixando',resolvendo_desde=NULL,aviso=NULL WHERE id=?",
+                con.execute("UPDATE jobs SET status='baixando',baixando_desde=CURRENT_TIMESTAMP,"
+                            "resolvendo_desde=NULL,aviso=NULL WHERE id=?",
                             (job_id,))
                 con.commit()
                 control.start_download(DOWNLOAD_TIMEOUT_SECONDS)
@@ -1656,7 +1665,7 @@ def jobs(req: Request, pagina: int = 0, limite: int = 25):
         pagina = min(pagina, max(0, paginas - 1))
         rows = [dict(row) for row in con.execute(
             "SELECT id,titulo,arquivo,status,pct,erro,criado,concluido_em,erro_em,bytes_done,bytes_total,"
-            "item_id,hidden,aviso,iniciado_em,resolvendo_desde,resolver_timeouts "
+            "item_id,hidden,aviso,iniciado_em,resolvendo_desde,baixando_desde,resolver_timeouts "
             "FROM jobs WHERE hidden=0 AND status NOT IN ('concluido','erro') ORDER BY CASE status "
             "WHEN 'baixando' THEN 0 WHEN 'resolvendo' THEN 1 WHEN 'aguardando_download' THEN 2 "
             "WHEN 'pausando' THEN 3 WHEN 'cancelando' THEN 4 WHEN 'fila' THEN 5 WHEN 'pausado' THEN 6 "
@@ -1664,7 +1673,7 @@ def jobs(req: Request, pagina: int = 0, limite: int = 25):
             "id DESC LIMIT ? OFFSET ?", (limite, pagina * limite))]
         active_rows = [dict(row) for row in con.execute(
             "SELECT id,titulo,arquivo,status,pct,erro,criado,concluido_em,erro_em,bytes_done,bytes_total,"
-            "item_id,hidden,aviso,iniciado_em,resolvendo_desde,resolver_timeouts FROM jobs "
+            "item_id,hidden,aviso,iniciado_em,resolvendo_desde,baixando_desde,resolver_timeouts FROM jobs "
             "WHERE hidden=0 AND status IN "
             "('resolvendo','aguardando_download','baixando','pausando','cancelando') ORDER BY id DESC")]
         counts = {row["status"]: row["total"] for row in
@@ -2172,8 +2181,7 @@ def _contagens_jobs() -> dict[str, int]:
 
 @app.get("/api/arquivos")
 def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
-          limite: int = 25, incluir_concluidos: bool = False,
-          pagina_concluidos: int = 0, limite_concluidos: int = 25):
+          limite: int = 25):
     checar(req)
     limite = max(1, min(100, limite))
     pages = {
@@ -2192,7 +2200,7 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
                 " AND arquivo IS NOT NULL AND arquivo!=''"
                 " GROUP BY arquivo"
                 "), classified AS ("
-                " SELECT j.arquivo,j.iniciado_em,j.criado,j.concluido_em,j.id,"
+                " SELECT j.arquivo,j.criado,j.concluido_em,j.id,"
                 " CASE WHEN i.tipo IN ('f','s') THEN i.tipo"
                 " WHEN j.arquivo GLOB 'movies/*' THEN 'f'"
                 " WHEN j.arquivo GLOB 'series/*' THEN 's' END AS tipo,"
@@ -2209,7 +2217,7 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
             page_count = (total + limite - 1) // limite
             page = min(pages[folder], max(0, page_count - 1))
             rows = con.execute(
-                latest_files + f"SELECT arquivo,iniciado_em,criado,tipo,tamanho FROM classified "
+                latest_files + f"SELECT arquivo,criado,concluido_em,tipo,tamanho FROM classified "
                 f"WHERE tipo=? AND {media_filter} "
                 "ORDER BY COALESCE(concluido_em,criado) DESC,id DESC LIMIT ? OFFSET ?",
                 (path_pattern, kind, limite, page * limite)).fetchall()
@@ -2225,14 +2233,10 @@ def files(req: Request, pagina_filmes: int = 0, pagina_series: int = 0,
                 relative_name = relative.as_posix()
                 entries.append({"nome": relative_name, "tipo": row["tipo"],
                                 "tamanho": int(row["tamanho"] or 0),
-                                "inicio": row["iniciado_em"] or row["criado"],
-                                "inicio_aproximado": not bool(row["iniciado_em"]),
+                                "conclusao": row["concluido_em"],
                                 "url": ticket_media(relative_name)})
             result[folder] = {"arquivos": entries, "total": total,
                               "pagina": page, "paginas": page_count}
-        if incluir_concluidos:
-            result["concluidos"] = _completed_jobs_page(
-                con, pagina_concluidos, limite_concluidos)
     return result
 
 
