@@ -226,15 +226,23 @@ def resolve_episode(source: dict, control=None) -> dict:
         control.checkpoint()
     response = session().get(page_url, timeout=TIMEOUT)
     response.raise_for_status()
-    match = re.search(
-        r'data-url=["\'](https://player\.zilla-networks\.com/m3u8/[a-f0-9]+)["\']',
-        response.text, re.IGNORECASE)
-    if not match:
-        raise RuntimeError("não foi encontrado um manifesto HLS no episódio Veranimi")
-    playlist_url = html.unescape(match.group(1))
-    headers = {"User-Agent": UA, "Accept": "*/*", "Referer": playlist_url,
-               "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "video",
-               "Sec-Fetch-Mode": "no-cors", "Accept-Language": "es-MX,es;q=0.9"}
+    embeds = [html.unescape(value) for value in re.findall(
+        r'data-url=["\']([^"\']+)["\']', response.text, re.IGNORECASE)]
+    bysekoze_url = next((value for value in embeds
+                        if urlparse(value).hostname in ("bysekoze.com", "www.bysekoze.com")
+                        and re.fullmatch(r"/e/[A-Za-z0-9]+/?", urlparse(value).path)), None)
+    if bysekoze_url:
+        playlist_url, headers = _resolve_bysekoze(bysekoze_url, control)
+    else:
+        zilla_url = next((value for value in embeds
+                          if urlparse(value).hostname == "player.zilla-networks.com"
+                          and urlparse(value).path.startswith("/m3u8/")), None)
+        if not zilla_url:
+            raise RuntimeError("não foi encontrado um servidor de vídeo compatível no episódio Veranimi")
+        playlist_url = zilla_url
+        headers = {"User-Agent": UA, "Accept": "*/*", "Referer": playlist_url,
+                   "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "video",
+                   "Sec-Fetch-Mode": "no-cors", "Accept-Language": "es-MX,es;q=0.9"}
     if control:
         control.checkpoint()
     manifest_response = session().get(playlist_url, headers=headers, timeout=TIMEOUT)
@@ -242,6 +250,84 @@ def resolve_episode(source: dict, control=None) -> dict:
         raise RuntimeError(f"manifesto HLS Veranimi indisponível: HTTP {manifest_response.status_code}")
     return {"provider": "veranimi", "url": playlist_url, "headers": headers,
             "title": str(source.get("title") or "")}
+
+
+def _resolve_bysekoze(embed_url: str, control=None) -> tuple[str, dict[str, str]]:
+    """Reproduz a etapa interativa do Servidor 1 e captura a playlist assinada."""
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("Playwright é necessário para abrir o Servidor 1 Veranimi") from exc
+
+    captured: dict[str, object] = {}
+    with sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--mute-audio", "--disable-dev-shm-usage",
+                      "--disable-gpu", "--no-first-run"])
+            context = browser.new_context(
+                user_agent=UA, viewport={"width": 1280, "height": 720}, locale="en-US")
+            page = context.new_page()
+
+            def on_response(result):
+                parsed = urlparse(result.url)
+                if not parsed.path.lower().endswith(".m3u8"):
+                    return
+                request_headers = result.request.headers
+                found = {
+                    "url": result.url,
+                    "status": result.status,
+                    "headers": {
+                        "User-Agent": request_headers.get("user-agent") or UA,
+                        "Accept": request_headers.get("accept") or "*/*",
+                        "Referer": request_headers.get("referer") or "https://ahetxy.org/",
+                    },
+                }
+                if parsed.path.lower().endswith("/master.m3u8") or not captured:
+                    captured.update(found)
+
+            page.on("response", on_response)
+            if control:
+                control.checkpoint()
+            page.goto(embed_url, wait_until="domcontentloaded", timeout=30000)
+            deadline = time.monotonic() + 45
+            clicked = False
+            while time.monotonic() < deadline and "url" not in captured:
+                if control:
+                    control.checkpoint()
+                if not clicked:
+                    for frame in page.frames:
+                        if frame == page.main_frame:
+                            continue
+                        try:
+                            button = frame.locator('button[aria-label="Play video"]')
+                            if button.is_visible(timeout=200):
+                                button.click(timeout=15000)
+                                clicked = True
+                                break
+                        except PlaywrightError:
+                            continue
+                if "url" not in captured:
+                    page.wait_for_timeout(400)
+            if "url" not in captured:
+                raise RuntimeError("o Servidor 1 não liberou uma playlist HLS após iniciar a reprodução")
+            if int(captured.get("status") or 0) not in (200, 206):
+                raise RuntimeError(f"playlist do Servidor 1 indisponível: HTTP {captured['status']}")
+            return str(captured["url"]), dict(captured["headers"])
+        except PlaywrightError as exc:
+            raise RuntimeError(f"não foi possível abrir o Servidor 1: {str(exc)[:180]}") from exc
+        finally:
+            try:
+                if "context" in locals():
+                    context.close()
+            except PlaywrightError:
+                pass
+            try:
+                if "browser" in locals():
+                    browser.close()
+            except PlaywrightError:
+                pass
 
 
 def resolver_fontes(sources: list, control=None) -> list[dict]:
