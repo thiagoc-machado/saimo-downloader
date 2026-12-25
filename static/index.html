@@ -47,6 +47,7 @@
     <nav class="tabs" aria-label="Seções">
       <button class="tab active" data-tab="catalog">Catálogo BR</button>
       <button class="tab" data-tab="en">Catálogo EN</button>
+      <button class="tab" data-tab="veranimi">Veranimi</button>
       <button class="tab" data-tab="novelties">Novidades</button>
       <button class="tab" data-tab="downloads">Downloads</button>
     </nav>
@@ -56,9 +57,10 @@
   <nav id="alphabet-rail" class="alphabet-rail" aria-label="Ir para títulos por letra" hidden></nav>
   <main>
     <section id="catalog-section">
-      <div class="heading"><div><h2 id="catalog-heading">Catálogo</h2><div id="catalog-count" class="subtle">Carregando catálogo…</div></div><div class="catalog-actions"><button id="thumbnail-blur-toggle" class="btn" type="button" aria-pressed="false">Ofuscar miniaturas</button><button id="catalog-filter-open" class="btn" type="button">Filtros</button><button id="catalog-filter-clear" class="btn" type="button" disabled>Limpar filtros</button><button id="catalog-sync-button" class="btn primary" type="button">Atualizar catálogo BR</button><button id="en-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo EN</button><button id="en-sync-cancel" class="btn danger" type="button" hidden>Interromper EN</button></div></div>
+      <div class="heading"><div><h2 id="catalog-heading">Catálogo</h2><div id="catalog-count" class="subtle">Carregando catálogo…</div></div><div class="catalog-actions"><button id="thumbnail-blur-toggle" class="btn" type="button" aria-pressed="false">Ofuscar miniaturas</button><button id="catalog-filter-open" class="btn" type="button">Filtros</button><button id="catalog-filter-clear" class="btn" type="button" disabled>Limpar filtros</button><button id="catalog-sync-button" class="btn primary" type="button">Atualizar catálogo BR</button><button id="en-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo EN</button><button id="en-sync-cancel" class="btn danger" type="button" hidden>Interromper EN</button><button id="veranimi-sync-button" class="btn primary" type="button" hidden>Atualizar catálogo Veranimi</button><button id="veranimi-sync-cancel" class="btn danger" type="button" hidden>Interromper Veranimi</button></div></div>
       <nav id="en-kind-filter" class="en-kind-filter" aria-label="Filtrar catálogo EN por tipo" hidden><button type="button" data-en-kind="" aria-pressed="true">Tudo</button><button type="button" data-en-kind="f" aria-pressed="false">Filmes</button><button type="button" data-en-kind="s" aria-pressed="false">Séries</button></nav>
       <div id="en-sync-state" class="sync-progress" hidden><div class="job-metrics"><span id="en-sync-phase">Pronto para sincronizar.</span><span id="en-sync-count"></span></div><div class="bar"><i id="en-sync-bar" style="width:0%"></i></div><p id="en-sync-current" class="notice"></p><p id="en-sync-error" class="job-error" hidden></p></div>
+      <div id="veranimi-sync-state" class="sync-progress" hidden><div class="job-metrics"><span id="veranimi-sync-phase">Pronto para sincronizar.</span><span id="veranimi-sync-count"></span></div><div class="bar"><i id="veranimi-sync-bar" style="width:0%"></i></div><p id="veranimi-sync-current" class="notice"></p><p id="veranimi-sync-error" class="job-error" hidden></p></div>
       <div id="grid" class="grid"></div><div id="empty" class="empty" hidden></div>
       <button id="more" class="more" hidden>Carregar mais</button>
     </section>
@@ -165,8 +167,8 @@
     const catalogFilters = {actor:'', director:'', genre:'', year:'', overview:''};
     let noveltyPage = 0, noveltyTotalAdded = 0, noveltyTotalRemoved = 0, noveltyLoading = false;
     let syncStartedAt = 0, activeTab = 'catalog', lastSyncStatus = null;
-    let catalogSyncRunning = false, enSyncRunning = false, activeDownloadCount = 0;
-    let pollTimer = null, lastJobsPollAt = 0, lastCatalogSyncPollAt = 0, lastEnSyncPollAt = 0;
+    let catalogSyncRunning = false, enSyncRunning = false, veranimiSyncRunning = false, activeDownloadCount = 0;
+    let pollTimer = null, lastJobsPollAt = 0, lastCatalogSyncPollAt = 0, lastEnSyncPollAt = 0, lastVeranimiSyncPollAt = 0;
     let lastBadgeState = '', pollingAbortController = null;
     let pollingIntervals = {active:3000,idle:30000,sync:5000,storage:60000};
     let refreshingDownloads = false, jobsLoaded = false, lastFilesAttempt = 0, filesRefreshing = false, filesRefreshPending = false, filesRefreshPendingReset = false, filesRefreshPendingPages = null, filesLoaded = false;
@@ -292,7 +294,7 @@
     async function loadAlphabetIndex(signal=null) {
       try {
         const tab=activeTab,kind=catalogKind();
-        const idioma = activeTab === 'en' ? 'en' : 'pt';
+        const idioma = activeTab === 'en' ? 'en' : activeTab === 'veranimi' ? 'veranimi' : 'pt';
         const data = await api(`/api/catalog/letters?tipo=${encodeURIComponent(kind)}&idioma=${idioma}`,signal?{signal}:{});
         if(tab!==activeTab||kind!==catalogKind())return;
         alphabetCounts = Object.fromEntries(data.letras.map(entry => [entry.letra, entry.total]));
@@ -312,7 +314,7 @@
           });
           rail.append(button);
         }
-        rail.hidden = (activeTab !== 'catalog' && activeTab !== 'en') || !Object.values(alphabetCounts).some(Boolean);
+        rail.hidden = !['catalog','en','veranimi'].includes(activeTab) || !Object.values(alphabetCounts).some(Boolean);
         alphabetDirty=false;
       } catch (error) { if(error.name!=='AbortError')console.warn('Não foi possível carregar o índice alfabético:', error); }
     }
@@ -340,7 +342,8 @@
       finally{noveltyLoading=false;}
     }
     function catalogParams(pageNumber, incluirContagem=false, somenteContagem=false) {
-      const params = new URLSearchParams({q: $('#search').value.trim(), tipo: catalogKind(), pagina: String(pageNumber), limite: '60', idioma: activeTab === 'en' ? 'en' : 'pt'});
+      const idioma = activeTab === 'en' ? 'en' : activeTab === 'veranimi' ? 'veranimi' : 'pt';
+      const params = new URLSearchParams({q: $('#search').value.trim(), tipo: catalogKind(), pagina: String(pageNumber), limite: '60', idioma});
       for(const [key,value] of Object.entries({ator:catalogFilters.actor,diretor:catalogFilters.director,
         genero:catalogFilters.genre,ano:catalogFilters.year,sinopse:catalogFilters.overview})) if(value)params.set(key,value);
       if (selectedLetter) params.set('letra', selectedLetter);
@@ -366,6 +369,7 @@
           message($('#empty'),result.catalogo_sincronizado
             ?'Nenhum resultado. Tente outro título ou filtro.'
             :activeTab==='en'?'Catálogo EN ainda não sincronizado. Use “Atualizar catálogo EN” para carregar títulos.'
+              :activeTab==='veranimi'?'Catálogo Veranimi ainda não sincronizado. Use “Atualizar catálogo Veranimi” para carregar animes.'
               :'Catálogo ainda não sincronizado. Execute: python sync_catalog.py --imagens (ou docker compose exec saimo python sync_catalog.py --imagens).');
         }
       } catch(error) { if(error.name!=='AbortError'&&generation===queryGeneration)console.warn('Não foi possível contar os títulos do catálogo:',error); }
@@ -405,7 +409,7 @@
     function renderCard(item, targetId='grid') {
       const card = document.createElement('article'); card.className = 'card'; card.dataset.itemId=String(item.id);
       const posterWrap=document.createElement('div');posterWrap.className='poster-wrap';
-      const posterKey=`${activeTab==='en'?'en':'pt'}:${item.id}`;posterWrap.dataset.posterKey=posterKey;
+      const posterKey=`${activeTab}:${item.id}`;posterWrap.dataset.posterKey=posterKey;
       const image = document.createElement('img'); image.className = 'poster'; image.loading = 'lazy'; image.decoding='async';image.fetchPriority='low';image.alt = `Pôster: ${item.titulo}`;
       if (item.poster) image.src = item.poster; else posterWrap.hidden = true;
       image.onerror = () => { posterWrap.hidden = true; };
@@ -451,7 +455,7 @@
       if (typeof value === 'string') { try { return JSON.parse(value); } catch { return []; } }
       return value;
     };
-    const versionLabel = (version) => version === 'dub' ? 'Dublado' : version === 'leg' ? 'Legendado' : version === 'orig' ? 'Original (EN)' : version;
+    const versionLabel = (version) => version === 'dub' ? 'Dublado' : version === 'leg' ? 'Legendado' : version === 'orig' ? 'Original (EN)' : version === 'veranimi' ? 'Legendado (ES)' : version;
     function episodeSources(episode) {
       const sources = parseSources(episode.fontes);
       if (Array.isArray(sources)) return sources;
@@ -459,7 +463,7 @@
     }
     function providerName(source) {
       try {
-        if (source && typeof source === 'object' && source.provider) return ({ytdlp:'yt-dlp',vidsrc:'VidSrc',capture:'Captura',vidplay:'VidPlay'})[source.provider] || source.provider;
+        if (source && typeof source === 'object' && source.provider) return ({ytdlp:'yt-dlp',vidsrc:'VidSrc',capture:'Captura',vidplay:'VidPlay',veranimi:'Veranimi'})[source.provider] || source.provider;
         const host = new URL(typeof source === 'string' ? source : source.url).hostname.toLowerCase().replace(/^www\./, '');
         if (host.includes('saimo-tv.pages.dev')) return 'Saimo';
         if (host.includes('dbonline')) return 'DBOnline';
@@ -515,7 +519,8 @@
     }
     async function openItem(id) {
       try {
-        selectedItem = await api(`/api/item/${id}?idioma=${activeTab === 'en' ? 'en' : 'pt'}`);
+        const idioma = activeTab === 'en' ? 'en' : activeTab === 'veranimi' ? 'veranimi' : 'pt';
+        selectedItem = await api(`/api/item/${id}?idioma=${idioma}`);
         $('#detail-title').textContent = selectedItem.titulo + (selectedItem.ano ? ` (${selectedItem.ano})` : '');
         $('#detail-meta').textContent = [selectedItem.tipo === 's' ? 'Série' : 'Filme', selectedItem.generos ? `Gêneros: ${selectedItem.generos}` : ''].filter(Boolean).join(' · ');
         const poster = $('#detail-poster'); poster.hidden = !selectedItem.poster;
@@ -652,16 +657,62 @@
       catch (error) { showToast(error.message); }
       finally { $('#en-sync-cancel').disabled=false; }
     }
+    let previousVeranimiSyncStatus = null;
+    async function refreshVeranimiSyncStatus(signal=null) {
+      try {
+        const state = await api('/api/veranimi/catalog/sync/status',signal?{signal}:{});
+        lastVeranimiSyncPollAt=Date.now();
+        veranimiSyncRunning=state.status==='executando';
+        const busy=veranimiSyncRunning;
+        $('#veranimi-sync-state').hidden=activeTab!=='veranimi';
+        $('#veranimi-sync-phase').textContent=state.fase||(state.status==='concluido'?'Catálogo atualizado.':'Pronto para sincronizar.');
+        const total=Number(state.total)||0,processed=Number(state.processados)||0;
+        $('#veranimi-sync-count').textContent=total?`${processed.toLocaleString('pt-BR')} / ${total.toLocaleString('pt-BR')} animes`: `${processed.toLocaleString('pt-BR')} animes`;
+        $('#veranimi-sync-bar').style.width=`${Number(state.porcentagem)||0}%`;
+        $('#veranimi-sync-bar').classList.toggle('indeterminate',busy&&!total);
+        $('#veranimi-sync-current').textContent=state.atual||'';
+        $('#veranimi-sync-error').hidden=!state.erro;
+        $('#veranimi-sync-error').textContent=state.erro||'';
+        $('#veranimi-sync-button').disabled=busy;
+        $('#veranimi-sync-button').textContent=busy?'Sincronizando Veranimi…':state.status==='erro'?'Tentar sincronizar Veranimi novamente':'Atualizar catálogo Veranimi';
+        $('#veranimi-sync-cancel').hidden=!busy;
+        if(previousVeranimiSyncStatus==='executando'&&state.status==='concluido'&&activeTab==='veranimi'){
+          alphabetDirty=true;resetCatalog();
+        }
+        previousVeranimiSyncStatus=state.status;
+        schedulePolling();
+        return state;
+      } catch(error) {
+        if(error.name==='AbortError')return null;
+        $('#veranimi-sync-state').hidden=activeTab!=='veranimi';
+        $('#veranimi-sync-error').hidden=false;
+        $('#veranimi-sync-error').textContent=error.message;
+        return null;
+      }
+    }
+    async function startVeranimiSync() {
+      $('#veranimi-sync-button').disabled=true;
+      try { await api('/api/veranimi/catalog/sync',{method:'POST'}); await refreshVeranimiSyncStatus(); }
+      catch(error) { showToast(error.message); $('#veranimi-sync-button').disabled=false; }
+    }
+    async function cancelVeranimiSync() {
+      $('#veranimi-sync-cancel').disabled=true;
+      try { await api('/api/veranimi/catalog/sync/cancel',{method:'POST'}); await refreshVeranimiSyncStatus(); }
+      catch(error) { showToast(error.message); }
+      finally { $('#veranimi-sync-cancel').disabled=false; }
+    }
     function showTab(name) {
-      const wasCatalog = activeTab === 'catalog' || activeTab === 'en';
-      const isCatalog = name === 'catalog' || name === 'en';
+      const wasCatalog = ['catalog','en','veranimi'].includes(activeTab);
+      const isCatalog = ['catalog','en','veranimi'].includes(name);
       const catalogChanged = wasCatalog && isCatalog && activeTab !== name;
       const enteringCatalog=!wasCatalog&&isCatalog;activeTab=name;
       $('#catalog-section').hidden = !isCatalog;$('#novelties-section').hidden=name!=='novelties';$('#downloads-section').hidden=name!=='downloads';
       $('#search').hidden=!isCatalog;$('#kind').hidden=!isCatalog||name==='en';$('#en-kind-filter').hidden=name!=='en';$('#alphabet-rail').hidden=!isCatalog||!Object.values(alphabetCounts).some(Boolean);updateEnKindFilter();
-      $('#catalog-heading').textContent = name === 'en' ? 'Catálogo EN · áudio original' : 'Catálogo BR · dublado e legendado';
+      $('#catalog-heading').textContent = name === 'en' ? 'Catálogo EN · áudio original' : name === 'veranimi' ? 'Veranimi · anime legendado em espanhol' : 'Catálogo BR · dublado e legendado';
       $('#thumbnail-blur-toggle').hidden = !isCatalog;
       $('#catalog-sync-button').hidden = name !== 'catalog'; $('#en-sync-button').hidden = name !== 'en';
+      $('#veranimi-sync-button').hidden = name !== 'veranimi';
+      $('#veranimi-sync-cancel').hidden = name !== 'veranimi' || !veranimiSyncRunning;
       $('#en-sync-cancel').hidden = true;
       document.querySelectorAll('.tab').forEach(button => button.classList.toggle('active', button.dataset.tab === name));
       document.querySelectorAll('.tab').forEach(button => { if(button.dataset.tab===name)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current'); });
@@ -671,6 +722,8 @@
       else if(catalogChanged || enteringCatalog) { selectedLetter='';pendingLetterScroll=false;updateAlphabetSelection();alphabetDirty=true;resetCatalog(); }
       if(name==='en') refreshEnSyncStatus();
       else $('#en-sync-state').hidden=true;
+      if(name==='veranimi') refreshVeranimiSyncStatus();
+      else $('#veranimi-sync-state').hidden=true;
       void runPollingCycle(true);
     }
     function updateSyncControls(state) {
@@ -898,6 +951,9 @@
       }else if(activeTab==='en'){
         const interval=enSyncRunning?pollingIntervals.sync:Math.max(pollingIntervals.idle,60000);
         due.push(Math.max(0,interval-(now-lastEnSyncPollAt)));
+      }else if(activeTab==='veranimi'){
+        const interval=veranimiSyncRunning?pollingIntervals.sync:Math.max(pollingIntervals.idle,60000);
+        due.push(Math.max(0,interval-(now-lastVeranimiSyncPollAt)));
       }
       if(due.length)pollTimer=setTimeout(()=>{void runPollingCycle();},Math.min(...due));
     }
@@ -917,6 +973,9 @@
       }else if(activeTab==='en'){
         const interval=enSyncRunning?pollingIntervals.sync:Math.max(pollingIntervals.idle,60000);
         if(force||now-lastEnSyncPollAt>=interval)tasks.push(refreshEnSyncStatus(controller.signal));
+      }else if(activeTab==='veranimi'){
+        const interval=veranimiSyncRunning?pollingIntervals.sync:Math.max(pollingIntervals.idle,60000);
+        if(force||now-lastVeranimiSyncPollAt>=interval)tasks.push(refreshVeranimiSyncStatus(controller.signal));
       }
       await Promise.allSettled(tasks);
       if(pollingAbortController===controller)pollingAbortController=null;
@@ -1207,6 +1266,8 @@
     $('#catalog-sync-button').addEventListener('click',openCatalogSync);
     $('#en-sync-button').addEventListener('click',startEnSync);
     $('#en-sync-cancel').addEventListener('click',cancelEnSync);
+    $('#veranimi-sync-button').addEventListener('click',startVeranimiSync);
+    $('#veranimi-sync-cancel').addEventListener('click',cancelVeranimiSync);
     $('#catalog-sync-start').addEventListener('click',startCatalogSync);
     $('#catalog-sync-stop').addEventListener('click',stopCatalogSync);
     $('#catalog-sync-cancel').addEventListener('click',()=>$('#catalog-sync-dialog').close());
@@ -1253,8 +1314,8 @@
         clearTimeout(pollTimer);pollTimer=null;pollingAbortController?.abort();
         for(const controller of activeGetControllers)controller.abort();
       }else{
-        lastJobsPollAt=lastCatalogSyncPollAt=lastEnSyncPollAt=0;
-        if(activeTab==='catalog'||activeTab==='en'){
+        lastJobsPollAt=lastCatalogSyncPollAt=lastEnSyncPollAt=lastVeranimiSyncPollAt=0;
+        if(['catalog','en','veranimi'].includes(activeTab)){
           if(catalogLoadAborted)void loadPage(catalogGenerationController?.signal);
           void loadCatalogCount(queryGeneration,catalogGenerationController?.signal);
           if(alphabetDirty)void loadAlphabetIndex(catalogGenerationController?.signal);

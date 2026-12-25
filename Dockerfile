@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright
 
-COPY app.py saimo_core.py saimo_en.py sync_catalog.py sync_en.py ./
+COPY app.py saimo_core.py saimo_en.py saimo_veranimi.py sync_catalog.py sync_en.py sync_veranimi.py ./
 COPY static ./static
 
 RUN mkdir -p /app/data /app/static/posters /downloads

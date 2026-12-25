@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 
 import saimo_core as core
 import saimo_en
+import saimo_veranimi
 
 load_dotenv()
 faulthandler.enable()
@@ -79,6 +80,9 @@ catalog_sync_thread: threading.Thread | None = None
 catalog_sync_lock_en = threading.Lock()
 catalog_sync_cancel_en = threading.Event()
 catalog_sync_thread_en: threading.Thread | None = None
+catalog_sync_lock_veranimi = threading.Lock()
+catalog_sync_cancel_veranimi = threading.Event()
+catalog_sync_thread_veranimi: threading.Thread | None = None
 worker_shutdown = threading.Event()
 worker_threads: list[threading.Thread] = []
 active_progress: dict[int, dict[str, float | int]] = {}
@@ -115,6 +119,7 @@ async def lifespan(application):
         worker_shutdown.set()
         catalog_sync_cancel.set()
         catalog_sync_cancel_en.set()
+        catalog_sync_cancel_veranimi.set()
         with controle_lock:
             for control in tuple(controles.values()):
                 control.pause()
@@ -383,6 +388,18 @@ def preparar_armazenamento() -> None:
           iniciado TEXT, finalizado TEXT, ultima_concluida TEXT, erro TEXT, cancelar INTEGER NOT NULL DEFAULT 0);
         INSERT OR IGNORE INTO catalog_sync_status_en(id,status) VALUES(1,'ocioso');
         UPDATE catalog_sync_status_en SET status='interrompido',fase='Interrompido',
+          atual='A aplicação foi reiniciada durante a atualização',finalizado=CURRENT_TIMESTAMP
+          WHERE status='executando';
+        CREATE TABLE IF NOT EXISTS catalog_sync_status_veranimi(
+          id INTEGER PRIMARY KEY CHECK(id=1), status TEXT NOT NULL DEFAULT 'ocioso',
+          fase TEXT, atual TEXT, processados INTEGER NOT NULL DEFAULT 0,
+          total INTEGER NOT NULL DEFAULT 0, iniciado TEXT, finalizado TEXT,
+          erro TEXT, cancelar INTEGER NOT NULL DEFAULT 0);
+        INSERT OR IGNORE INTO catalog_sync_status_veranimi(id,status) VALUES(1,'ocioso');
+        CREATE TABLE IF NOT EXISTS veranimi_items(
+          item_id INTEGER PRIMARY KEY, anime_id INTEGER NOT NULL, anime_url TEXT NOT NULL,
+          atualizado INTEGER NOT NULL, episodios_atualizado INTEGER NOT NULL DEFAULT 0);
+        UPDATE catalog_sync_status_veranimi SET status='interrompido',fase='Interrompido',
           atual='A aplicação foi reiniciada durante a atualização',finalizado=CURRENT_TIMESTAMP
           WHERE status='executando';
         """)
@@ -754,6 +771,9 @@ def worker() -> None:
                            for source in sources]
                 resolved = saimo_en.resolver_fontes(
                     sources, control, int(task_data.get("provider_offset") or 0))
+            elif any(isinstance(source, dict) and source.get("provider") == "veranimi"
+                     for source in sources):
+                resolved = saimo_veranimi.resolver_fontes(sources, control)
             else:
                 resolved = core.resolver_fontes(sources, control)
             control.checkpoint()
@@ -862,6 +882,7 @@ def worker() -> None:
             try:
                 con.close()
                 saimo_en.close_thread_resources()
+                saimo_veranimi.close_thread_session()
                 core.close_thread_session()
             except Exception as exc:
                 logger.warning("Could not close resolver worker resources: %s", type(exc).__name__)
@@ -1109,6 +1130,7 @@ def download_worker() -> None:
             try:
                 con.close()
                 saimo_en.close_thread_resources()
+                saimo_veranimi.close_thread_session()
                 core.close_thread_session()
             except Exception as exc:
                 logger.warning("Could not close download worker resources: %s", type(exc).__name__)
@@ -1123,8 +1145,8 @@ def catalog_letters(req: Request, tipo: str = "", idioma: str = "pt"):
     checar(req)
     if tipo not in ("", "f", "s"):
         raise HTTPException(400, "tipo deve ser f ou s")
-    if idioma not in ("pt", "en", "todos"):
-        raise HTTPException(400, "idioma deve ser pt, en ou todos")
+    if idioma not in ("pt", "en", "veranimi", "todos"):
+        raise HTTPException(400, "idioma deve ser pt, en, veranimi ou todos")
     letter_column = ("coalesce(nullif(titulo_en_norm,''),titulo_norm)"
                      if idioma == "en" else "titulo_norm")
     conditions, values = [], []
@@ -1156,8 +1178,8 @@ def items(req: Request, q: str = "", tipo: str = "", pagina: int = 0,
           ano: str = "", sinopse: str = "", incluir_contagem: bool = True,
           somente_contagem: bool = False):
     checar(req)
-    if idioma not in ("pt", "en", "todos"):
-        raise HTTPException(400, "idioma deve ser pt, en ou todos")
+    if idioma not in ("pt", "en", "veranimi", "todos"):
+        raise HTTPException(400, "idioma deve ser pt, en, veranimi ou todos")
     pagina = max(0, pagina)
     limite = max(1, min(100, limite))
     conditions, values = ["1=1"], []
@@ -1366,6 +1388,65 @@ def cancel_catalog_sync_en(req: Request):
     return {"status": "interrompendo"}
 
 
+def _catalog_sync_veranimi_worker() -> None:
+    import sync_veranimi
+    try:
+        sync_veranimi.main(cancel_event=catalog_sync_cancel_veranimi)
+    except Exception:
+        logger.exception("Veranimi catalog sync failed")
+    finally:
+        catalog_sync_cancel_veranimi.clear()
+        catalog_sync_lock_veranimi.release()
+
+
+@app.get("/api/veranimi/catalog/sync/status")
+def catalog_sync_status_veranimi(req: Request):
+    checar(req)
+    with session() as con:
+        row = con.execute("SELECT * FROM catalog_sync_status_veranimi WHERE id=1").fetchone()
+    result = dict(row) if row else {"status": "ocioso", "processados": 0, "total": 0}
+    total = int(result.get("total") or 0)
+    processed = int(result.get("processados") or 0)
+    result["porcentagem"] = round(min(100, processed * 100 / total), 1) if total else 0
+    return result
+
+
+@app.post("/api/veranimi/catalog/sync")
+def start_catalog_sync_veranimi(req: Request):
+    checar(req)
+    global catalog_sync_thread_veranimi
+    if not catalog_sync_lock_veranimi.acquire(blocking=False):
+        raise HTTPException(409, "atualização do catálogo Veranimi já está em andamento")
+    catalog_sync_cancel_veranimi.clear()
+    try:
+        with session() as con:
+            current = con.execute(
+                "SELECT status FROM catalog_sync_status_veranimi WHERE id=1").fetchone()
+            if current and current[0] == "executando":
+                raise HTTPException(409, "atualização do catálogo Veranimi já está em andamento")
+            con.execute("UPDATE catalog_sync_status_veranimi SET status='executando',fase='Iniciando',"
+                        "atual='Preparando catálogo',processados=0,total=0,iniciado=CURRENT_TIMESTAMP,"
+                        "finalizado=NULL,erro=NULL,cancelar=0 WHERE id=1")
+        catalog_sync_thread_veranimi = threading.Thread(
+            target=_catalog_sync_veranimi_worker, daemon=True, name="saimo-catalog-sync-veranimi")
+        catalog_sync_thread_veranimi.start()
+    except Exception:
+        catalog_sync_lock_veranimi.release()
+        raise
+    return {"status": "executando"}
+
+
+@app.post("/api/veranimi/catalog/sync/cancel")
+def cancel_catalog_sync_veranimi(req: Request):
+    checar(req)
+    if not catalog_sync_lock_veranimi.locked():
+        raise HTTPException(409, "não há atualização Veranimi em andamento")
+    catalog_sync_cancel_veranimi.set()
+    with session() as con:
+        con.execute("UPDATE catalog_sync_status_veranimi SET cancelar=1,fase='Interrompendo' WHERE id=1")
+    return {"status": "interrompendo"}
+
+
 @app.get("/api/catalog/novelties")
 def catalog_novelties(req: Request, pagina: int = 0, limite: int = 60):
     checar(req)
@@ -1455,15 +1536,27 @@ def enriquecer_detalhes_tmdb(result: dict) -> dict:
 @app.get("/api/item/{item_id}")
 def item(req: Request, item_id: int, idioma: str = "pt"):
     checar(req)
-    if idioma not in ("pt", "en"):
-        raise HTTPException(400, "idioma deve ser pt ou en")
+    if idioma not in ("pt", "en", "veranimi"):
+        raise HTTPException(400, "idioma deve ser pt, en ou veranimi")
     with session() as con:
         row = con.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(404, "item não encontrado")
-        episodes = [dict(ep) for ep in con.execute(
-            "SELECT temp,ep,versao,fontes FROM episodes WHERE item_id=? ORDER BY temp,ep,versao",
-            (item_id,))]
+        if idioma == "veranimi":
+            site_item = con.execute(
+                "SELECT anime_id,anime_url FROM veranimi_items WHERE item_id=?", (item_id,)).fetchone()
+            episodes = []
+            if site_item:
+                try:
+                    episodes = saimo_veranimi.load_item_episodes(
+                        con, item_id, int(site_item["anime_id"]), str(site_item["anime_url"]))
+                except (requests.RequestException, RuntimeError, ValueError) as exc:
+                    raise HTTPException(502, f"Não foi possível carregar episódios do Veranimi: {str(exc)[:180]}") from exc
+            episodes = [dict(ep) for ep in episodes]
+        else:
+            episodes = [dict(ep) for ep in con.execute(
+                "SELECT temp,ep,versao,fontes FROM episodes WHERE item_id=? AND versao!='veranimi' "
+                "ORDER BY temp,ep,versao", (item_id,))]
         new_episodes = {(entry[0], entry[1], entry[2]) for entry in con.execute(
             "SELECT temp,ep,versao FROM catalog_sync_changes "
             "WHERE tipo='episodio_adicionado' AND item_id=?", (item_id,))}
@@ -1544,7 +1637,7 @@ def _download_from_body(body: object):
     except (ValueError, TypeError, AttributeError):
         raise HTTPException(400, "item_id inválido")
     version = str(body.get("versao", "dub"))
-    if version not in ("dub", "leg", "orig"):
+    if version not in ("dub", "leg", "orig", "veranimi"):
         raise HTTPException(400, "versão inválida")
     original = version == "orig"
     if original:

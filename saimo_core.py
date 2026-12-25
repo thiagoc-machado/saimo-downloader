@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import errno
+import hashlib
 import re
 import select
 import shutil
@@ -618,6 +619,200 @@ def baixar_hls_ffmpeg(master_url: str, destino: str, cb=None,
             process.wait()
 
 
+def baixar_hls_veranimi(master_url: str, destino: str, cb=None,
+                        headers: dict[str, str] | None = None,
+                        control: DownloadControl | None = None) -> None:
+    """Estagia os segmentos Veranimi por HTTP e usa ffmpeg apenas para o remux local."""
+    request_headers = dict(headers or {})
+    referer = request_headers.get("Referer") or master_url
+    manifest = get_fonte(master_url, referer=referer, extra_headers=request_headers, attempts=2)
+    playlist_url = master_url
+    if "#EXT-X-STREAM-INF" in manifest:
+        variant = escolher_variante(manifest, QUALIDADE)
+        if not variant:
+            raise RuntimeError("playlist Veranimi sem variantes HLS utilizáveis")
+        playlist_url = urljoin(master_url, variant)
+        manifest = get_fonte(playlist_url, referer=referer,
+                             extra_headers=request_headers, attempts=2)
+    if "#EXTM3U" not in manifest[:200]:
+        raise RuntimeError("playlist HLS Veranimi inválida")
+    lines = manifest.splitlines()
+    if any(line.startswith("#EXT-X-KEY:") and re.search(r"METHOD=(?!NONE(?:,|$))", line)
+           for line in lines):
+        raise RuntimeError("playlist HLS Veranimi criptografada não é suportada")
+    if any(line.startswith("#EXT-X-BYTERANGE:") for line in lines):
+        raise RuntimeError("playlist HLS Veranimi com faixas de bytes não é suportada")
+
+    map_uri = None
+    for line in lines:
+        if line.startswith("#EXT-X-MAP:"):
+            found = re.search(r'URI="([^"]+)"', line)
+            if not found:
+                raise RuntimeError("playlist HLS Veranimi com mapa inválido")
+            map_uri = urljoin(playlist_url, found.group(1))
+            break
+    segment_urls = [urljoin(playlist_url, line.strip()) for line in lines
+                    if line.strip() and not line.lstrip().startswith("#")]
+    if not segment_urls:
+        raise RuntimeError("playlist HLS Veranimi vazia")
+    folder = destino + ".segs"
+    fingerprint = hashlib.sha256((playlist_url + "\n" + manifest).encode("utf-8")).hexdigest()
+    marker = os.path.join(folder, "manifest.sha256")
+    try:
+        previous = Path(marker).read_text(encoding="ascii").strip()
+    except OSError:
+        previous = ""
+    if previous != fingerprint:
+        shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder, exist_ok=True)
+    Path(marker).write_text(fingerprint, encoding="ascii")
+
+    map_name = "init.mp4" if map_uri else None
+    local_lines = []
+    segment_index = 0
+    for line in lines:
+        if line.startswith("#EXT-X-MAP:") and map_name:
+            local_lines.append(re.sub(r'URI="[^"]+"', f'URI="{map_name}"', line))
+        elif line.strip() and not line.lstrip().startswith("#"):
+            local_lines.append(f"segment-{segment_index:06d}.m4s")
+            segment_index += 1
+        else:
+            local_lines.append(line)
+    local_playlist = os.path.join(folder, "playlist.m3u8")
+    Path(local_playlist).write_text("\n".join(local_lines) + "\n", encoding="utf-8")
+
+    byte_lock = threading.Lock()
+    progress = {"complete": 0, "bytes": 0}
+
+    def save_remote(url: str, path: str) -> int:
+        if control:
+            control.checkpoint()
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return os.path.getsize(path)
+        temporary = path + ".part"
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
+        _check_free_space(path)
+        # Veranimi serves genuine fMP4 segments from *.html URLs and labels
+        # them as text/html. Use the raw streaming response here, then reject
+        # actual HTML error pages by inspecting the body instead of trusting
+        # the incorrect MIME type.
+        with get(url, referer=referer, stream=True, extra_headers=request_headers,
+                 attempts=2) as response:
+            if response.status_code not in (200, 206):
+                raise RuntimeError(f"HTTP {response.status_code} ao baixar segmento Veranimi")
+            length = int(response.headers.get("Content-Length") or 0)
+            if length:
+                _check_free_space(path, length)
+            chunks = iter(response.iter_content(CHUNK))
+            first_chunk = next(chunks, b"")
+            if not first_chunk:
+                raise RuntimeError("segmento HLS Veranimi vazio")
+            prefix = first_chunk.lstrip()[:32].lower()
+            if prefix.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+                raise RuntimeError("segmento HLS Veranimi retornou uma página HTML")
+            amount = len(first_chunk)
+            with open(temporary, "wb") as output:
+                output.write(first_chunk)
+                if cb:
+                    with byte_lock:
+                        progress["bytes"] += len(first_chunk)
+                        cb(progress["complete"], len(segment_urls), progress["bytes"], 0)
+                for chunk in chunks:
+                    if control:
+                        control.checkpoint()
+                    if chunk:
+                        output.write(chunk)
+                        amount += len(chunk)
+                        if cb:
+                            with byte_lock:
+                                progress["bytes"] += len(chunk)
+                                cb(progress["complete"], len(segment_urls), progress["bytes"], 0)
+            if amount <= 0:
+                raise RuntimeError("segmento HLS Veranimi vazio")
+        os.replace(temporary, path)
+        return amount
+
+    try:
+        if map_uri:
+            save_remote(map_uri, os.path.join(folder, map_name))
+        from concurrent.futures import ThreadPoolExecutor
+
+        def save_segment(item):
+            index, url = item
+            if control:
+                control.checkpoint()
+            path = os.path.join(folder, f"segment-{index:06d}.m4s")
+            existed = os.path.isfile(path) and os.path.getsize(path) > 0
+            amount = save_remote(url, path)
+            with byte_lock:
+                progress["complete"] += 1
+                if existed:
+                    progress["bytes"] += amount
+                if cb:
+                    cb(progress["complete"], len(segment_urls), progress["bytes"], 0)
+            return path
+
+        with ThreadPoolExecutor(max_workers=SEGMENTOS) as pool:
+            list(pool.map(save_segment, enumerate(segment_urls)))
+        _check_free_space(destino)
+        temporary_output = destino + ".part"
+        try:
+            os.remove(temporary_output)
+        except FileNotFoundError:
+            pass
+        duration = sum(float(value) for value in re.findall(r"#EXTINF:([0-9.]+)", manifest))
+        command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", local_playlist,
+                   "-c", "copy", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
+                   "-f", "mp4", temporary_output]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, bufsize=1)
+        try:
+            while process.poll() is None:
+                if control:
+                    control.checkpoint()
+                ready, _, _ = select.select([process.stdout], [], [], 0.25)
+                if not ready or process.stdout is None:
+                    continue
+                line = process.stdout.readline()
+                if line.startswith("out_time_ms=") and cb:
+                    try:
+                        elapsed = int(line.split("=", 1)[1]) / 1_000_000
+                        cb(min(elapsed, duration) if duration else elapsed, duration, 0, 0)
+                    except ValueError:
+                        pass
+            stderr = process.stderr.read() if process.stderr else ""
+            if process.returncode:
+                raise RuntimeError(f"ffmpeg não conseguiu juntar os segmentos Veranimi: {stderr[-300:]}")
+            if not os.path.isfile(temporary_output) or not os.path.getsize(temporary_output):
+                raise RuntimeError("ffmpeg não gerou o arquivo Veranimi")
+            os.replace(temporary_output, destino)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if process.stdout:
+                process.stdout.close()
+            if process.stderr:
+                process.stderr.close()
+    except (DownloadPaused, DownloadCancelled, DownloadResolveTimeout):
+        try:
+            os.remove(destino + ".part")
+        except FileNotFoundError:
+            pass
+        raise
+    except Exception:
+        try:
+            os.remove(destino + ".part")
+        except FileNotFoundError:
+            pass
+        raise
+    else:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def baixar(fontes: list[str | dict], destino_base: str, cb=None,
            control: DownloadControl | None = None) -> str | None:
     errors = []
@@ -633,7 +828,9 @@ def baixar(fontes: list[str | dict], destino_base: str, cb=None,
         try:
             if control:
                 control.checkpoint()
-            if parsed.path.endswith((".m3u8", ".txt")):
+            if candidato.get("provider") == "veranimi":
+                baixar_hls_veranimi(url, output, cb, headers, control)
+            elif parsed.path.endswith((".m3u8", ".txt")):
                 if isinstance(fonte, dict):
                     baixar_hls_ffmpeg(url, output, cb, headers, qualidade, control)
                 else:
