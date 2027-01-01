@@ -4,3 +4,4 @@ requests==2.32.3
 python-dotenv==1.0.1
 yt-dlp
 playwright
+httpx==0.28.1

@@ -218,21 +218,39 @@ def load_item_episodes(con, item_id: int, anime_id: int, anime_url: str) -> list
 
 
 def resolve_episode(source: dict, control=None) -> dict:
-    """Resolve o link de episódio ao manifesto HLS usado pelo Servidor 1."""
+    """Resolve o Servidor 1 Byse/Ahetxy ou o manifesto legado do Zilla."""
     page_url = str(source.get("url") or "").strip()
     if urlparse(page_url).hostname not in ("verani.me", "www.verani.me"):
         raise RuntimeError("endereço de episódio Veranimi inválido")
     if control:
         control.checkpoint()
-    response = session().get(page_url, timeout=TIMEOUT)
+    response = None
+    for attempt in range(3):
+        try:
+            response = session().get(page_url, timeout=TIMEOUT)
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(attempt + 1)
+            continue
+        if response.status_code < 500 or attempt == 2:
+            break
+        time.sleep(attempt + 1)
+    if response is None:
+        raise RuntimeError("não foi possível carregar o episódio Veranimi")
     response.raise_for_status()
     embeds = [html.unescape(value) for value in re.findall(
         r'data-url=["\']([^"\']+)["\']', response.text, re.IGNORECASE)]
     bysekoze_url = next((value for value in embeds
-                        if urlparse(value).hostname in ("bysekoze.com", "www.bysekoze.com")
-                        and re.fullmatch(r"/e/[A-Za-z0-9]+/?", urlparse(value).path)), None)
+                        if urlparse(value).hostname in (
+                            "bysekoze.com", "www.bysekoze.com", "byse.sx", "www.byse.sx",
+                            "ahetxy.org", "www.ahetxy.org")
+                        and re.fullmatch(r"/(?:e|download)/[a-z0-9]{12}/?",
+                                         urlparse(value).path, re.IGNORECASE)), None)
     if bysekoze_url:
-        playlist_url, headers = _resolve_bysekoze(bysekoze_url, control)
+        import saimo_byse
+
+        return saimo_byse.resolve_sync(source, bysekoze_url, control)
     else:
         zilla_url = next((value for value in embeds
                           if urlparse(value).hostname == "player.zilla-networks.com"
@@ -248,12 +266,34 @@ def resolve_episode(source: dict, control=None) -> dict:
     manifest_response = session().get(playlist_url, headers=headers, timeout=TIMEOUT)
     if manifest_response.status_code not in (200, 206) or "#EXTM3U" not in manifest_response.text[:200]:
         raise RuntimeError(f"manifesto HLS Veranimi indisponível: HTTP {manifest_response.status_code}")
+    manifest_text = manifest_response.text
+    variant_url = None
+    manifest_lines = manifest_text.splitlines()
+    for index, line in enumerate(manifest_lines):
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            variant_url = next((urljoin(playlist_url, value.strip())
+                                for value in manifest_lines[index + 1:]
+                                if value.strip() and not value.lstrip().startswith("#")), None)
+            if variant_url:
+                break
+    if variant_url:
+        variant_response = session().get(variant_url, headers=headers, timeout=TIMEOUT)
+        if variant_response.status_code not in (200, 206) or "#EXTM3U" not in variant_response.text[:200]:
+            raise RuntimeError(
+                f"playlist de mídia Veranimi indisponível: HTTP {variant_response.status_code}")
+        manifest_text = variant_response.text
+    duration = sum(float(value) for value in re.findall(r"#EXTINF:([0-9.]+)", manifest_text))
+    if duration and duration < 120:
+        raise RuntimeError(
+            f"o Servidor 1 retornou uma mídia de apenas {int(duration)} s; "
+            "o player pode estar bloqueando a reprodução incorporada")
     return {"provider": "veranimi", "url": playlist_url, "headers": headers,
             "title": str(source.get("title") or "")}
 
 
-def _resolve_bysekoze(embed_url: str, control=None) -> tuple[str, dict[str, str]]:
-    """Reproduz a etapa interativa do Servidor 1 e captura a playlist assinada."""
+def _resolve_bysekoze(page_url: str, embed_url: str,
+                      control=None) -> tuple[str, dict[str, str]]:
+    """Captura o HLS mantendo o Servidor 1 dentro da página original."""
     try:
         from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError as exc:
@@ -290,30 +330,92 @@ def _resolve_bysekoze(embed_url: str, control=None) -> tuple[str, dict[str, str]
             page.on("response", on_response)
             if control:
                 control.checkpoint()
-            page.goto(embed_url, wait_until="domcontentloaded", timeout=30000)
+            navigation = None
+            for attempt in range(3):
+                if control:
+                    control.checkpoint()
+                navigation = page.goto(page_url, wait_until="domcontentloaded", timeout=45000)
+                if navigation is not None and navigation.status < 500:
+                    break
+                if attempt < 2:
+                    page.wait_for_timeout(1000 * (attempt + 1))
+            if navigation is None or navigation.status != 200:
+                status = navigation.status if navigation is not None else "sem resposta"
+                raise RuntimeError(f"página do episódio Veranimi indisponível: HTTP {status}")
+            button_selector = f'button.servidor-tab[data-url="{embed_url}"]'
+            server_button = page.locator(button_selector).first
+            if not server_button.count():
+                raise RuntimeError("o Servidor 1 não aparece na página original do episódio")
+            try:
+                server_button.evaluate("element => element.scrollIntoView({block: 'center'})")
+                page.wait_for_timeout(300)
+                server_button.click(timeout=10000, force=True)
+            except PlaywrightError as exc:
+                raise RuntimeError("não foi possível ativar o Servidor 1 na página do Veranimi") from exc
+
+            embed_id = urlparse(embed_url).path.rstrip("/").rsplit("/", 1)[-1]
+            iframe_selector = (f'iframe[data-src="{embed_url}"],'
+                               f'iframe[src="{embed_url}"]')
+            iframe = page.locator(iframe_selector).first
+            if iframe.count():
+                try:
+                    iframe.evaluate("element => element.scrollIntoView({block: 'center'})")
+                except PlaywrightError:
+                    pass
             deadline = time.monotonic() + 45
             clicked = False
+            player_frame = None
             while time.monotonic() < deadline and "url" not in captured:
                 if control:
                     control.checkpoint()
-                if not clicked:
-                    for frame in page.frames:
-                        if frame == page.main_frame:
-                            continue
-                        try:
-                            button = frame.locator('button[aria-label="Play video"]')
-                            if button.is_visible(timeout=200):
-                                button.click(timeout=15000)
+                bysekoze_frames = [
+                    frame for frame in page.frames
+                    if urlparse(frame.url).hostname in ("bysekoze.com", "www.bysekoze.com")
+                    and embed_id in urlparse(frame.url).path
+                ]
+                for frame in page.frames:
+                    if frame == page.main_frame:
+                        continue
+                    try:
+                        button = frame.locator('button[aria-label="Play video"]')
+                        if button.is_visible(timeout=200):
+                            player_frame = frame
+                            if not clicked:
+                                button.click(timeout=15000, force=True)
                                 clicked = True
-                                break
-                        except PlaywrightError:
-                            continue
+                            break
+                    except PlaywrightError:
+                        continue
                 if "url" not in captured:
                     page.wait_for_timeout(400)
+            if not bysekoze_frames:
+                raise RuntimeError("o embed do Servidor 1 não carregou dentro da página Veranimi")
             if "url" not in captured:
                 raise RuntimeError("o Servidor 1 não liberou uma playlist HLS após iniciar a reprodução")
             if int(captured.get("status") or 0) not in (200, 206):
                 raise RuntimeError(f"playlist do Servidor 1 indisponível: HTTP {captured['status']}")
+
+            # A reprodução isolada pode devolver um preview curto com a tela
+            # anti-hotlink após alguns segundos. Não o aceite como episódio.
+            if player_frame is not None:
+                for _ in range(10):
+                    if control:
+                        control.checkpoint()
+                    try:
+                        duration = player_frame.evaluate(
+                            "() => { const video = document.querySelector('video'); "
+                            "return video ? video.duration : NaN; }")
+                        if duration == duration and duration > 0:
+                            if duration < 120:
+                                player_host = urlparse(player_frame.url).hostname or "ahetxy.org"
+                                download_url = f"https://{player_host}/download/{embed_id}"
+                                raise RuntimeError(
+                                    f"prévia/bloqueio de {int(duration)} s; download oficial "
+                                    f"(reCAPTCHA): {download_url}")
+                            break
+                    except PlaywrightError:
+                        pass
+                    page.wait_for_timeout(400)
             return str(captured["url"]), dict(captured["headers"])
         except PlaywrightError as exc:
             raise RuntimeError(f"não foi possível abrir o Servidor 1: {str(exc)[:180]}") from exc
@@ -345,3 +447,26 @@ def resolver_fontes(sources: list, control=None) -> list[dict]:
     if not resolved:
         raise RuntimeError("Veranimi: " + (errors[-1] if errors else "nenhuma fonte de episódio disponível"))
     return resolved
+
+
+def main() -> int:
+    """Exibe metadados Byse sem iniciar um download quando chamado em dry-run."""
+    import argparse
+    import saimo_byse
+
+    parser = argparse.ArgumentParser(description="Inspeciona um arquivo Byse/Ahetxy")
+    parser.add_argument("--code", required=True, help="código de 12 caracteres do arquivo")
+    parser.add_argument("--dry-run", action="store_true", help="consulta metadados e sai")
+    args = parser.parse_args()
+    try:
+        data = saimo_byse.inspect_code_sync(args.code)
+    except Exception as exc:
+        parser.exit(1, f"erro: {str(exc)}\n")
+    if not args.dry_run:
+        data["layer"] += " (nenhum download iniciado; use a fila do Saimo)"
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

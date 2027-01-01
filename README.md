@@ -166,3 +166,11 @@ docker compose down
 - Fontes DASH (`.mpd`) e playlists HLS criptografadas ou com mapas/faixas de bytes não são suportadas; a fila informa esse motivo no erro do job.
 - `SAIMO_TOKEN` protege a API e os arquivos servidos por `/media`. Deixe o servidor acessível apenas a pessoas de confiança.
 - O serviço lê as listas e fontes do catálogo configurado. Use fontes e baixe arquivos apenas quando tiver autorização para isso.
+
+### Resolvedor Byse/Ahetxy (Veranimi)
+
+O Servidor 1 do Veranimi consulta metadados em `https://api.byse.sx/v2` com `BYSE_API_KEY`, que deve ficar apenas no ambiente do container (por exemplo, em `.env`, nunca no código ou em logs). `BYSE_BASE_URL` altera a API. `BYSE_MAX_QUALITY` define a qualidade máxima (padrão `1080p`). O perfil persistente do navegador usa `/app/data/byse-profile` e o estado de sessão usa `/app/data/byse-state.json`; personalize com `BYSE_PROFILE_DIR` e `BYSE_STATE_PATH`. `CAPTCHA_WAIT_SECONDS` limita a espera pelo checkbox (padrão 45 segundos).
+
+O resolvedor consulta a duração, qualidades e legendas; tenta a camada premium apenas quando a conta informa que os links de stream estão habilitados; depois tenta capturar o HLS dentro do iframe aberto pela página original; por fim, usa a página oficial de download e aguarda o reCAPTCHA e a contagem regressiva. Um artefato só segue para a fila depois que o `ffprobe` confirma pelo menos 120 segundos e ao menos 90% da duração informada pela API. A camada oficial não resolve desafios de imagem: se o checkbox não for confirmado dentro do prazo, a tentativa termina. O arquivo validado é transferido para a fila existente por uma URL HTTP local temporária, que aceita retomada e expira após uma hora.
+
+Para inspecionar um arquivo sem iniciar a captura ou o download, configure `BYSE_API_KEY` no ambiente e rode `python -m saimo_veranimi --code <codigo-12-caracteres> --dry-run`.
