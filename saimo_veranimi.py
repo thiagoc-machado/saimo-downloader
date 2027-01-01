@@ -16,6 +16,7 @@ SITE = "https://verani.me"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 TIMEOUT = (8, 30)
+CATALOG_RETRY_DELAYS = (1, 2, 4)
 _thread_sessions = threading.local()
 
 
@@ -37,10 +38,27 @@ def close_thread_session() -> None:
 
 def catalog_page(page: int, per_page: int = 100) -> tuple[list[dict], int, int]:
     """Lê uma página do post type anime da API REST do WordPress."""
-    response = session().get(
-        f"{SITE}/wp-json/wp/v2/anime",
-        params={"page": max(1, int(page)), "per_page": max(1, min(100, int(per_page))), "_embed": "1"},
-        timeout=TIMEOUT)
+    url = f"{SITE}/wp-json/wp/v2/anime"
+    params = {
+        "page": max(1, int(page)),
+        "per_page": max(1, min(100, int(per_page))),
+        "_embed": "1",
+    }
+    response = None
+    for attempt in range(len(CATALOG_RETRY_DELAYS) + 1):
+        try:
+            response = session().get(url, params=params, timeout=TIMEOUT)
+        except requests.RequestException:
+            if attempt == len(CATALOG_RETRY_DELAYS):
+                raise
+            time.sleep(CATALOG_RETRY_DELAYS[attempt])
+            continue
+        if response.status_code < 500 or attempt == len(CATALOG_RETRY_DELAYS):
+            break
+        response.close()
+        time.sleep(CATALOG_RETRY_DELAYS[attempt])
+
+    assert response is not None
     if response.status_code == 400 and page > 1:
         # WordPress usa 400 quando a página pedida já ultrapassa X-WP-TotalPages.
         try:
