@@ -145,6 +145,14 @@ def _episode_page_link(page_html: str) -> str | None:
     return urljoin(SITE, html.unescape(match.group(1))) if match else None
 
 
+def _chapter_id_from_link(chapter_link: str) -> str | None:
+    """Extrai o ID WordPress do sufixo do permalink de capítulo do Veranimi."""
+    match = re.search(
+        r"(?:^|/)capitulo-\d+-episodio-\d+-(\d+)/?$",
+        urlparse(chapter_link).path, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
 def episodes_for_anime(anime_id: int, anime_url: str) -> list[dict]:
     """Pede ao modal do site todos os episódios e devolve temporadas ordenadas."""
     if urlparse(anime_url).hostname not in ("verani.me", "www.verani.me"):
@@ -160,7 +168,10 @@ def episodes_for_anime(anime_id: int, anime_url: str) -> list[dict]:
             chapter_response.raise_for_status()
             extra_nonce, extra_ids = _modal_credentials(chapter_response.text)
             nonce = extra_nonce or nonce
-            chapter_ids = extra_ids or chapter_ids
+            chapter_ids = list(dict.fromkeys([*extra_ids, *chapter_ids]))
+            permalink_id = _chapter_id_from_link(chapter_link)
+            if permalink_id and permalink_id not in chapter_ids:
+                chapter_ids.append(permalink_id)
     if not nonce:
         raise RuntimeError("não foi possível encontrar o nonce do modal de episódios Veranimi")
     if not chapter_ids:
